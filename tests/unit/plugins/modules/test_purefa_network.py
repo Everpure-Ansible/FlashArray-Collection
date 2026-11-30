@@ -4422,3 +4422,214 @@ class TestUpdateInterfaceNoGatewayPatchBody:
         assert "netmask" in sent
         assert sent["gateway"] == "0.0.0.0"
         assert "mtu" not in sent
+
+
+class StrictModel:
+    """Stand-in for an SDK model that only takes what the real one takes
+
+    The SDK models are built from keyword arguments. A positional argument
+    raises TypeError, and a keyword that is not a field of the model is
+    dropped without a word, so the request goes out without it. A MagicMock
+    accepts both, which is how issue #1112 stayed hidden.
+    """
+
+    FIELDS = ()
+
+    def __init__(self, **fields):
+        unknown = sorted(set(fields).difference(self.FIELDS))
+        if unknown:
+            raise TypeError(
+                "{0} has no field {1}".format(type(self).__name__, ", ".join(unknown))
+            )
+        for field in self.FIELDS:
+            setattr(self, field, fields.get(field))
+
+
+class StrictReferenceNoId(StrictModel):
+    FIELDS = ("name",)
+
+
+class StrictPatchEth(StrictModel):
+    FIELDS = (
+        "add_subinterfaces",
+        "address",
+        "gateway",
+        "mtu",
+        "netmask",
+        "preferred_arrays",
+        "remediation_mode",
+        "remove_subinterfaces",
+        "subinterfaces",
+        "subnet",
+    )
+
+
+class StrictInterfacePatch(StrictModel):
+    FIELDS = ("attached_servers", "enabled", "eth", "override_npiv_check", "services")
+
+
+def _bond(members, **eth_fields):
+    """An existing LACP bond over the given member ports"""
+    fields = {"mtu": 1500, "subinterfaces": [_subref(port) for port in members]}
+    fields.update(eth_fields)
+    return FakeInterface(FakeEth(**fields), name="bond0", enabled=True)
+
+
+def _bond_params(subordinates, **overrides):
+    """Params for a play that restates the member ports of an existing bond"""
+    return _main_params(
+        name="bond0", interface="lacp", subordinates=subordinates, **overrides
+    )
+
+
+def _change_members(bond, params, free_ports=(), check_mode=False):
+    """Run main() on a bond with the SDK models held to their real fields
+
+    A port that is the member of a bond is not listed by the array, so the
+    array stores only the bond and the ports that are free.
+    """
+    spare = [
+        FakeInterface(FakeEth(mtu=1500), name=port, enabled=False)
+        for port in free_ports
+    ]
+    mock_array = _array_storing(bond, *spare)
+    mock_module = Mock()
+    mock_module.check_mode = check_mode
+    mock_module.params = params
+    mock_module.fail_json.side_effect = SystemExit(1)
+    mock_module.exit_json.side_effect = SystemExit(0)
+    module_path = "plugins.modules.purefa_network."
+    with patch(module_path + "AnsibleModule", return_value=mock_module), patch(
+        module_path + "get_array", return_value=mock_array
+    ), patch(module_path + "check_response"), patch(
+        module_path + "ReferenceNoId", StrictReferenceNoId
+    ), patch(
+        module_path + "NetworkinterfacepatchEth", StrictPatchEth
+    ), patch(
+        module_path + "NetworkInterfacePatch", StrictInterfacePatch
+    ):
+        try:
+            main()
+        except SystemExit:
+            pass
+    return mock_module, mock_array
+
+
+def _member_patches(mock_array):
+    """The member port changes sent, in order, as (field, [port names])"""
+    sent = []
+    for call in mock_array.patch_network_interfaces.call_args_list:
+        eth = call[1]["network"].eth
+        for field in ("add_subinterfaces", "remove_subinterfaces", "subinterfaces"):
+            references = getattr(eth, field, None)
+            if references is not None:
+                sent.append((field, [reference.name for reference in references]))
+    return sent
+
+
+class TestUpdateInterfaceMemberPorts:
+    """Changing the member ports of an existing interface (#1112)"""
+
+    def test_members_changed_on_an_interface_with_a_gateway(self):
+        bond = _bond(
+            ["ct0.eth8", "ct0.eth9"],
+            address="10.21.200.30",
+            netmask="255.255.255.0",
+            gateway="10.21.200.1",
+        )
+        mock_module, mock_array = _change_members(
+            bond, _bond_params(["ct0.eth9", "ct0.eth7"]), free_ports=["ct0.eth7"]
+        )
+
+        mock_module.fail_json.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=True)
+        # Two requests, the addition first
+        assert _member_patches(mock_array) == [
+            ("add_subinterfaces", ["ct0.eth7"]),
+            ("remove_subinterfaces", ["ct0.eth8"]),
+        ]
+
+    def test_members_changed_when_the_task_clears_the_gateway(self):
+        bond = _bond(["ct0.eth8"])
+        mock_module, mock_array = _change_members(
+            bond,
+            _bond_params(["ct0.eth8", "ct0.eth9"], gateway="0.0.0.0"),
+            free_ports=["ct0.eth9"],
+        )
+
+        mock_module.fail_json.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=True)
+        assert _member_patches(mock_array) == [("add_subinterfaces", ["ct0.eth9"])]
+
+    def test_members_changed_on_an_interface_without_a_gateway(self):
+        bond = _bond(["ct0.eth8", "ct0.eth9"])
+        mock_module, mock_array = _change_members(
+            bond, _bond_params(["ct0.eth9", "ct0.eth7"]), free_ports=["ct0.eth7"]
+        )
+
+        mock_module.exit_json.assert_called_once_with(changed=True)
+        assert _member_patches(mock_array) == [
+            ("add_subinterfaces", ["ct0.eth7"]),
+            ("remove_subinterfaces", ["ct0.eth8"]),
+        ]
+        # The interface is changed in place, never deleted and created again
+        mock_array.delete_network_interfaces.assert_not_called()
+        mock_array.post_network_interfaces.assert_not_called()
+
+    def test_member_changes_are_sent_before_the_other_settings(self):
+        bond = _bond(["ct0.eth8"])
+        mock_module, mock_array = _change_members(
+            bond, _bond_params(["ct0.eth8", "ct0.eth9"]), free_ports=["ct0.eth9"]
+        )
+
+        first = mock_array.patch_network_interfaces.call_args_list[0][1]
+        assert first["names"] == ["bond0"]
+        assert [port.name for port in first["network"].eth.add_subinterfaces] == [
+            "ct0.eth9"
+        ]
+
+    def test_only_a_removal_sends_one_member_request(self):
+        bond = _bond(["ct0.eth8", "ct0.eth9"])
+        mock_module, mock_array = _change_members(bond, _bond_params(["ct0.eth8"]))
+
+        assert _member_patches(mock_array) == [("remove_subinterfaces", ["ct0.eth9"])]
+        mock_module.exit_json.assert_called_once_with(changed=True)
+
+    def test_same_members_in_another_order_is_no_change(self):
+        bond = _bond(["ct0.eth9", "ct0.eth8"])
+        mock_module, mock_array = _change_members(
+            bond, _bond_params(["ct0.eth8", "ct0.eth9"])
+        )
+
+        # A current member is not listed by the array, and is not looked up
+        mock_module.fail_json.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=False)
+        mock_array.patch_network_interfaces.assert_not_called()
+
+    def test_unknown_port_fails_before_anything_is_written(self):
+        bond = _bond(["ct0.eth8"])
+        mock_module, mock_array = _change_members(
+            bond, _bond_params(["ct0.eth8", "ct0.eth99"])
+        )
+
+        assert "ct0.eth99" in mock_module.fail_json.call_args[1]["msg"]
+        mock_array.patch_network_interfaces.assert_not_called()
+        mock_array.delete_network_interfaces.assert_not_called()
+
+    def test_unknown_port_fails_in_check_mode_too(self):
+        bond = _bond(["ct0.eth8"])
+        mock_module, mock_array = _change_members(
+            bond, _bond_params(["ct0.eth8", "ct0.eth99"]), check_mode=True
+        )
+
+        assert "ct0.eth99" in mock_module.fail_json.call_args[1]["msg"]
+        mock_module.exit_json.assert_not_called()
+
+    def test_check_mode_reports_the_change_and_writes_nothing(self):
+        bond = _bond(["ct0.eth8"])
+        mock_module, mock_array = _change_members(
+            bond, _bond_params(["ct0.eth9"]), free_ports=["ct0.eth9"], check_mode=True
+        )
+
+        mock_module.exit_json.assert_called_once_with(changed=True)
+        mock_array.patch_network_interfaces.assert_not_called()
