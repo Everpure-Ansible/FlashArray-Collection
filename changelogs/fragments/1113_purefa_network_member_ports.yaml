@@ -1,0 +1,2 @@
+bugfixes:
+  - "purefa_network - changing ``subordinates`` on an existing interface now adds and removes the member ports in place. It failed with a TypeError when the interface had a gateway, and deleted and recreated the interface otherwise."
