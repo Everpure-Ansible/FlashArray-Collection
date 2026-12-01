@@ -130,6 +130,7 @@ except ImportError:
 from ansible.module_utils.basic import AnsibleModule
 from ansible_collections.everpure.flasharray.plugins.module_utils.purefa import (
     get_array,
+    get_tls_arguments,
     purefa_argument_spec,
 )
 from ansible_collections.everpure.flasharray.plugins.module_utils.version import (
@@ -276,6 +277,7 @@ def update_connection(module, array, target_array):
                 target=module.params["target_url"],
                 api_token=module.params["target_api"],
                 user_agent=user_agent,
+                **get_tls_arguments(module),
             )
             connection_key = list(
                 remote_system.get_array_connections_connection_key(
@@ -340,6 +342,7 @@ def create_connection(module, array):
         target=module.params["target_url"],
         api_token=module.params["target_api"],
         user_agent=user_agent,
+        **get_tls_arguments(module),
     )
     try:
         connections = remote_system.get_array_connections_connection_key(

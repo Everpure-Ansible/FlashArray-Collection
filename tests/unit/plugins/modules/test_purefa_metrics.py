@@ -27,8 +27,17 @@ sys.modules["ansible_collections.everpure.flasharray.plugins"] = MagicMock()
 sys.modules["ansible_collections.everpure.flasharray.plugins.module_utils"] = (
     MagicMock()
 )
+
+
+def _tls_from_task(module):
+    """The shared resolver, reduced to the task parameters"""
+    return bool(module.params.get("validate_certs")), module.params.get("ca_path")
+
+
+mock_purefa = MagicMock()
+mock_purefa.get_tls_settings.side_effect = _tls_from_task
 sys.modules["ansible_collections.everpure.flasharray.plugins.module_utils.purefa"] = (
-    MagicMock()
+    mock_purefa
 )
 
 from unittest.mock import patch
@@ -527,6 +536,21 @@ class TestReadExposition:
         read_exposition(module)
 
         assert mock_fetch.call_args[1]["use_proxy"] is False
+
+    @patch("plugins.modules.purefa_metrics.fetch_url")
+    def test_the_shared_tls_settings_reach_fetch_url(self, mock_fetch):
+        """fetch_url reads validate_certs from the module parameters"""
+        mock_fetch.return_value = self._fetch(body=EXPOSITION)
+        module = _module(validate_certs=None, ca_path="/etc/pki/lab-ca.pem")
+        mock_purefa.get_tls_settings.side_effect = None
+        mock_purefa.get_tls_settings.return_value = (True, "/etc/pki/lab-ca.pem")
+        try:
+            read_exposition(module)
+        finally:
+            mock_purefa.get_tls_settings.side_effect = _tls_from_task
+
+        assert module.params["validate_certs"] is True
+        assert mock_fetch.call_args[1]["ca_path"] == "/etc/pki/lab-ca.pem"
 
 
 class TestMain:

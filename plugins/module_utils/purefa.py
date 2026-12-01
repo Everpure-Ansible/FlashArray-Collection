@@ -47,14 +47,166 @@ except ImportError:
 HAS_PYPURECLIENT = True
 try:
     from pypureclient import flasharray
+    from pypureclient import configuration as pure_configuration
 except ImportError:
     HAS_PYPURECLIENT = False
 
+import os
 from os import environ
 import platform
+import shutil
+import tempfile
 
 VERSION = 1.5
 USER_AGENT_BASE = "Ansible"
+
+# The options that select an authentication mode, with their environment
+# variables, in the order used when the environment has to pick the mode.
+AUTH_MODES = (
+    ("api_token", "PUREFA_API"),
+    ("id_token", "PUREFA_ID_TOKEN"),
+    ("private_key_file", "PUREFA_PRIVATE_KEY_FILE"),
+)
+# What private_key_file needs besides the key itself.
+PRIVATE_KEY_SET = (
+    ("client_id", "PUREFA_CLIENT_ID"),
+    ("key_id", "PUREFA_KEY_ID"),
+    ("issuer", "PUREFA_ISSUER"),
+    ("username", "PUREFA_USERNAME"),
+)
+ENV_TRUE = ("1", "true", "yes", "on", "y", "t")
+ENV_FALSE = ("0", "false", "no", "off", "n", "f")
+
+
+def get_credentials(module):
+    """Return the authentication mode of the task and its Client() keywords
+
+    Three mutually exclusive modes are supported:
+      1. api_token - static API token (default, backwards compatible).
+      2. id_token - a pre-signed JWT, exchanged by the array for an access
+         token.
+      3. private_key_file with client_id, key_id, issuer and username - the
+         SDK signs the JWT locally before exchange.
+    Modes 2 and 3 require a matching API Client registered on the array
+    (see the purefa_apiclient module).
+
+    A mode named in the task wins over the PUREFA_* environment variables,
+    so a task that passes id_token or private_key_file never logs in with
+    an API token found in the environment. The environment picks the mode
+    only when the task names none. The mode is None when nothing is set.
+    """
+    params = module.params
+    in_task = [name for name, _env in AUTH_MODES if params.get(name)]
+    if len(in_task) > 1:
+        module.fail_json(
+            msg="Only one of api_token, id_token and private_key_file can be "
+            "set in a task, found: {0}".format(", ".join(in_task))
+        )
+    mode = value = None
+    if in_task:
+        mode = in_task[0]
+        value = params.get(mode)
+    else:
+        for name, env in AUTH_MODES:
+            if environ.get(env):
+                mode = name
+                value = environ.get(env)
+                break
+    if mode != "private_key_file":
+        return mode, ({mode: value} if mode else {})
+    credentials = {
+        "private_key_file": value,
+        "private_key_password": params.get("private_key_password")
+        or environ.get("PUREFA_PRIVATE_KEY_PASSWORD"),
+    }
+    missing = []
+    for name, env in PRIVATE_KEY_SET:
+        credentials[name] = params.get(name) or environ.get(env)
+        if not credentials[name]:
+            missing.append(name)
+    if missing:
+        module.fail_json(
+            msg="private_key_file also requires {0} (or the matching PUREFA_* "
+            "environment variables)".format(", ".join(missing))
+        )
+    return mode, credentials
+
+
+def session_api_token(module):
+    """Return the API token the task logs in with, None for a token login"""
+    mode, credentials = get_credentials(module)
+    if mode == "api_token":
+        return credentials["api_token"]
+    return None
+
+
+def get_tls_settings(module):
+    """Return whether to verify the array certificate, and the CA bundle
+
+    validate_certs set in the task decides. Unset, PUREFA_VALIDATE_CERTS
+    decides, and without either verification is on only when a CA bundle
+    is given.
+    """
+    ca_path = module.params.get("ca_path") or environ.get("PUREFA_CA_PATH")
+    validate = module.params.get("validate_certs")
+    if validate is None:
+        from_env = (environ.get("PUREFA_VALIDATE_CERTS") or "").strip().lower()
+        if from_env in ENV_TRUE:
+            validate = True
+        elif from_env in ENV_FALSE:
+            validate = False
+        elif from_env:
+            module.fail_json(
+                msg="PUREFA_VALIDATE_CERTS must be true or false, not "
+                "'{0}'".format(from_env)
+            )
+        else:
+            validate = bool(ca_path)
+    return bool(validate), ca_path or None
+
+
+def get_tls_arguments(module):
+    """Return the Client() keywords that switch certificate verification on
+
+    Empty when verification is off, which leaves the SDK default in place.
+    The CA bundle only reaches the transport through a Configuration; the
+    ssl_cert keyword of Client() is ignored by the SDK.
+    """
+    validate, ca_path = get_tls_settings(module)
+    if not validate:
+        return {}
+    config = pure_configuration.Configuration(ssl_ca_cert=ca_path)
+    config.verify_ssl = True
+    return {"configuration": config}
+
+
+def _token_login(arguments):
+    """Log in with an identity token and leave no access token on disk
+
+    The SDK writes the access token the array issues to a world-readable
+    file in the working directory and never reads it back. The client is
+    built inside a private temporary directory that is removed straight
+    away, and a later refresh of the token is pointed at the null device.
+    """
+    if arguments.get("private_key_file"):
+        arguments["private_key_file"] = os.path.abspath(
+            os.path.expanduser(arguments["private_key_file"])
+        )
+    try:
+        previous = os.getcwd()
+    except OSError:
+        previous = tempfile.gettempdir()
+    workdir = tempfile.mkdtemp(prefix="purefa-")
+    try:
+        os.chdir(workdir)
+        system = flasharray.Client(**arguments)
+    finally:
+        os.chdir(previous)
+        shutil.rmtree(workdir, ignore_errors=True)
+    token_manager = getattr(system, "_token_man", None)
+    if hasattr(token_manager, "_access_token_file"):
+        setattr(token_manager, "_access_token_file", os.devnull)
+    return system
 
 
 def get_array(module):
@@ -78,46 +230,9 @@ def get_array(module):
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client and/or requests are not installed.")
 
-    # Module parameters take precedence over the matching PUREFA_* env vars.
-    # Three mutually-exclusive authentication modes are supported:
-    #   1. api_token - static API token (default, backwards compatible).
-    #   2. id_token - a pre-signed JWT, exchanged by the array for an access
-    #      token.
-    #   3. private_key_file with client_id, key_id, issuer and username - the
-    #      SDK signs the JWT locally before exchange.
-    # Modes 2 and 3 require a matching API Client registered on the array
-    # (see the purefa_apiclient module).
     target = module.params["fa_url"] or environ.get("PUREFA_URL")
-    api = module.params["api_token"] or environ.get("PUREFA_API")
-    id_token = module.params.get("id_token") or environ.get("PUREFA_ID_TOKEN")
-    private_key_file = module.params.get("private_key_file") or environ.get(
-        "PUREFA_PRIVATE_KEY_FILE"
-    )
-    private_key_password = module.params.get("private_key_password") or environ.get(
-        "PUREFA_PRIVATE_KEY_PASSWORD"
-    )
-    username = module.params.get("username") or environ.get("PUREFA_USERNAME")
-    client_id = module.params.get("client_id") or environ.get("PUREFA_CLIENT_ID")
-    key_id = module.params.get("key_id") or environ.get("PUREFA_KEY_ID")
-    issuer = module.params.get("issuer") or environ.get("PUREFA_ISSUER")
-
-    common = {"target": target, "user_agent": user_agent}
-
-    if target and api:
-        system = flasharray.Client(api_token=api, **common)
-    elif target and id_token:
-        system = flasharray.Client(id_token=id_token, **common)
-    elif target and private_key_file and client_id and key_id and issuer and username:
-        system = flasharray.Client(
-            private_key_file=private_key_file,
-            private_key_password=private_key_password,
-            client_id=client_id,
-            key_id=key_id,
-            issuer=issuer,
-            username=username,
-            **common,
-        )
-    else:
+    mode, credentials = get_credentials(module)
+    if not target or not mode:
         module.fail_json(
             msg="You must set PUREFA_URL and PUREFA_API environment variables "
             "or the fa_url and api_token module arguments. Alternatively, use "
@@ -125,6 +240,16 @@ def get_array(module):
             "client_id, key_id, issuer and username (or the matching PUREFA_* "
             "environment variables)."
         )
+    arguments = {"target": target, "user_agent": user_agent}
+    arguments.update(credentials)
+    arguments.update(get_tls_arguments(module))
+    try:
+        if mode == "api_token":
+            system = flasharray.Client(**arguments)
+        else:
+            system = _token_login(arguments)
+    except Exception as exc:
+        module.fail_json(msg="FlashArray login to {0} failed: {1}".format(target, exc))
     try:
         system.get_hardware()
     except Exception:
@@ -150,4 +275,7 @@ def purefa_argument_spec():
         key_id=dict(no_log=False),
         issuer=dict(),
         disable_warnings=dict(type="bool", default=False),
+        # No default: an unset value falls back to PUREFA_VALIDATE_CERTS.
+        validate_certs=dict(type="bool"),
+        ca_path=dict(type="path"),
     )

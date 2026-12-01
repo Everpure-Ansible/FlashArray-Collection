@@ -739,3 +739,35 @@ class TestSecretOptions:
 
         argument_spec = mock_ansible_module.call_args[0][0]
         assert argument_spec["member_api"]["no_log"] is True
+
+    @patch("plugins.modules.purefa_fleet.get_tls_arguments")
+    @patch("plugins.modules.purefa_fleet.flasharray")
+    @patch("plugins.modules.purefa_fleet.HAS_DISTRO", False)
+    @patch("plugins.modules.purefa_fleet.HAS_URLLIB3", False)
+    def test_member_login_carries_the_tls_settings(self, mock_flasharray, mock_tls):
+        """The member array token is sent over the connection the task asked for"""
+        from plugins.modules.purefa_fleet import delete_fleet_members
+
+        mock_tls.return_value = {"configuration": "verified"}
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = {
+            "name": "test-fleet",
+            "member_url": "array.example.com",
+            "member_api": "fake-api-token",
+            "disable_warnings": False,
+        }
+        mock_array = Mock()
+        mock_remote = Mock()
+        mock_remote_array = Mock()
+        mock_remote_array.name = "remote-array"
+        mock_remote.get_arrays.return_value = Mock(items=[mock_remote_array])
+        mock_flasharray.Client.return_value = mock_remote
+        mock_member = Mock()
+        mock_member.member.name = "other-array"
+        mock_array.get_fleets_members.return_value = Mock(items=[mock_member])
+
+        delete_fleet_members(mock_module, mock_array)
+
+        mock_tls.assert_called_once_with(mock_module)
+        assert mock_flasharray.Client.call_args[1]["configuration"] == "verified"

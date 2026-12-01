@@ -7,8 +7,11 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import os
 import sys
 from unittest.mock import Mock, patch, MagicMock
+
+import pytest
 
 # Mock external dependencies before importing purefa
 sys.modules["pypureclient"] = MagicMock()
@@ -16,7 +19,42 @@ sys.modules["pypureclient.flasharray"] = MagicMock()
 sys.modules["urllib3"] = MagicMock()
 sys.modules["distro"] = MagicMock()
 
-from plugins.module_utils.purefa import get_array, purefa_argument_spec
+from plugins.module_utils.purefa import (
+    get_array,
+    get_credentials,
+    get_tls_arguments,
+    get_tls_settings,
+    purefa_argument_spec,
+    session_api_token,
+)
+
+
+def _module(**params):
+    """A module whose fail_json ends the run, as the real one does"""
+    module = Mock()
+    module.params = {
+        "fa_url": "flasharray.example.com",
+        "api_token": None,
+        "disable_warnings": False,
+    }
+    module.params.update(params)
+    module.fail_json.side_effect = SystemExit("fail_json called")
+    return module
+
+
+def _failure(module):
+    """The message of the single fail_json call"""
+    module.fail_json.assert_called_once()
+    return module.fail_json.call_args[1]["msg"]
+
+
+PRIVATE_KEY_SET = {
+    "private_key_file": "/run/secrets/aap.pem",
+    "username": "automation",
+    "client_id": "cid-123",
+    "key_id": "kid-456",
+    "issuer": "AAP",
+}
 
 
 class TestPurefaArgumentSpec:
@@ -58,8 +96,16 @@ class TestPurefaArgumentSpec:
             "key_id",
             "issuer",
             "disable_warnings",
+            "validate_certs",
+            "ca_path",
         }
         assert set(result.keys()) == expected_keys
+
+    def test_validate_certs_has_no_default(self):
+        """An unset validate_certs has to stay None for the environment fallback."""
+        result = purefa_argument_spec()
+        assert result["validate_certs"] == {"type": "bool"}
+        assert result["ca_path"] == {"type": "path"}
 
     def test_token_auth_secrets_no_log(self):
         """Secret token-auth params must be marked no_log."""
@@ -279,3 +325,313 @@ class TestGetArray:
 
         mock_module.fail_json.assert_called_once()
         mock_client_class.assert_not_called()
+
+
+@patch("plugins.module_utils.purefa.environ")
+class TestCredentialOrder:
+    """The task decides the authentication mode before the environment does."""
+
+    def test_task_id_token_beats_environment_api_token(self, mock_environ):
+        mock_environ.get.side_effect = {"PUREFA_API": "env-token"}.get
+        module = _module(id_token="task-jwt")
+
+        assert get_credentials(module) == ("id_token", {"id_token": "task-jwt"})
+        assert session_api_token(module) is None
+
+    def test_task_private_key_beats_environment_tokens(self, mock_environ):
+        mock_environ.get.side_effect = {
+            "PUREFA_API": "env-token",
+            "PUREFA_ID_TOKEN": "env-jwt",
+        }.get
+        module = _module(**PRIVATE_KEY_SET)
+
+        mode, credentials = get_credentials(module)
+
+        assert mode == "private_key_file"
+        assert "api_token" not in credentials
+        assert "id_token" not in credentials
+        assert credentials["username"] == "automation"
+
+    def test_private_key_set_is_completed_from_the_environment(self, mock_environ):
+        mock_environ.get.side_effect = {
+            "PUREFA_USERNAME": "env-user",
+            "PUREFA_ISSUER": "env-issuer",
+            "PUREFA_PRIVATE_KEY_PASSWORD": "env-secret",
+        }.get
+        module = _module(
+            private_key_file="/run/secrets/aap.pem",
+            client_id="cid-123",
+            key_id="kid-456",
+            issuer="AAP",
+        )
+
+        credentials = get_credentials(module)[1]
+
+        assert credentials["username"] == "env-user"
+        assert credentials["issuer"] == "AAP"
+        assert credentials["private_key_password"] == "env-secret"
+
+    def test_missing_private_key_members_are_named(self, mock_environ):
+        mock_environ.get.return_value = None
+        module = _module(private_key_file="/run/secrets/aap.pem", key_id="kid-456")
+
+        with pytest.raises(SystemExit):
+            get_credentials(module)
+
+        message = _failure(module)
+        assert "client_id, issuer, username" in message
+        assert "key_id" not in message
+
+    def test_two_modes_in_one_task_fail(self, mock_environ):
+        mock_environ.get.return_value = None
+        module = _module(api_token="task-token", id_token="task-jwt")
+
+        with pytest.raises(SystemExit):
+            get_credentials(module)
+
+        assert "api_token, id_token" in _failure(module)
+
+    def test_environment_order_without_task_options(self, mock_environ):
+        mock_environ.get.side_effect = {
+            "PUREFA_API": "env-token",
+            "PUREFA_ID_TOKEN": "env-jwt",
+        }.get
+        module = _module()
+
+        assert get_credentials(module) == ("api_token", {"api_token": "env-token"})
+        assert session_api_token(module) == "env-token"
+
+    def test_username_alone_selects_no_mode(self, mock_environ):
+        """purefa_ad passes username for its own purpose."""
+        mock_environ.get.side_effect = {"PUREFA_API": "env-token"}.get
+        module = _module(username="ad-join-user")
+
+        assert get_credentials(module) == ("api_token", {"api_token": "env-token"})
+
+    def test_nothing_set(self, mock_environ):
+        mock_environ.get.return_value = None
+
+        assert get_credentials(_module()) == (None, {})
+
+
+@patch("plugins.module_utils.purefa.pure_configuration")
+@patch("plugins.module_utils.purefa.environ")
+class TestTlsSettings:
+    """Certificate verification is opt-in and travels in a Configuration."""
+
+    def test_off_by_default(self, mock_environ, mock_configuration):
+        mock_environ.get.return_value = None
+        module = _module()
+
+        assert get_tls_settings(module) == (False, None)
+        assert get_tls_arguments(module) == {}
+        mock_configuration.Configuration.assert_not_called()
+
+    def test_validate_certs_uses_the_system_trust_store(
+        self, mock_environ, mock_configuration
+    ):
+        mock_environ.get.return_value = None
+
+        arguments = get_tls_arguments(_module(validate_certs=True))
+
+        mock_configuration.Configuration.assert_called_once_with(ssl_ca_cert=None)
+        assert arguments == {
+            "configuration": mock_configuration.Configuration.return_value
+        }
+        assert arguments["configuration"].verify_ssl is True
+
+    def test_ca_path_turns_verification_on(self, mock_environ, mock_configuration):
+        mock_environ.get.return_value = None
+
+        arguments = get_tls_arguments(_module(ca_path="/etc/pki/lab-ca.pem"))
+
+        mock_configuration.Configuration.assert_called_once_with(
+            ssl_ca_cert="/etc/pki/lab-ca.pem"
+        )
+        assert arguments["configuration"].verify_ssl is True
+
+    def test_explicit_false_wins_over_ca_path(self, mock_environ, mock_configuration):
+        mock_environ.get.return_value = None
+        module = _module(validate_certs=False, ca_path="/etc/pki/lab-ca.pem")
+
+        assert get_tls_arguments(module) == {}
+
+    @pytest.mark.parametrize(
+        "value, expected",
+        [("true", True), ("1", True), ("False", False), ("no", False)],
+    )
+    def test_environment_switch(
+        self, mock_environ, mock_configuration, value, expected
+    ):
+        mock_environ.get.side_effect = {"PUREFA_VALIDATE_CERTS": value}.get
+
+        assert get_tls_settings(_module())[0] is expected
+
+    def test_task_value_wins_over_the_environment(
+        self, mock_environ, mock_configuration
+    ):
+        mock_environ.get.side_effect = {
+            "PUREFA_VALIDATE_CERTS": "true",
+            "PUREFA_CA_PATH": "/etc/pki/env-ca.pem",
+        }.get
+
+        assert get_tls_settings(_module(validate_certs=False)) == (
+            False,
+            "/etc/pki/env-ca.pem",
+        )
+        assert get_tls_settings(_module()) == (True, "/etc/pki/env-ca.pem")
+
+    def test_unreadable_environment_value_fails(self, mock_environ, mock_configuration):
+        """A typo must not switch verification off silently."""
+        mock_environ.get.side_effect = {"PUREFA_VALIDATE_CERTS": "ture"}.get
+        module = _module()
+
+        with pytest.raises(SystemExit):
+            get_tls_settings(module)
+
+        assert "PUREFA_VALIDATE_CERTS" in _failure(module)
+
+    @patch("plugins.module_utils.purefa.flasharray.Client")
+    @patch("plugins.module_utils.purefa.HAS_PYPURECLIENT", True)
+    def test_configuration_reaches_the_client(
+        self, mock_client_class, mock_environ, mock_configuration
+    ):
+        mock_environ.get.return_value = None
+
+        get_array(_module(api_token="task-token", validate_certs=True))
+
+        call_kwargs = mock_client_class.call_args[1]
+        assert (
+            call_kwargs["configuration"]
+            is mock_configuration.Configuration.return_value
+        )
+        assert "verify_ssl" not in call_kwargs
+        assert "ssl_cert" not in call_kwargs
+
+    @patch("plugins.module_utils.purefa.flasharray.Client")
+    @patch("plugins.module_utils.purefa.HAS_PYPURECLIENT", True)
+    def test_no_configuration_when_off(
+        self, mock_client_class, mock_environ, mock_configuration
+    ):
+        mock_environ.get.return_value = None
+
+        get_array(_module(api_token="task-token"))
+
+        assert "configuration" not in mock_client_class.call_args[1]
+
+
+class _TokenFileClient:
+    """Stands in for the SDK client, which drops its access token in the cwd"""
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.built_in = os.getcwd()
+        with open("oauth21.0token.access_token", "w") as handle:
+            handle.write("bearer-token")
+        self._token_man = Mock(_access_token_file="oauth21.0token.access_token")
+
+    def get_hardware(self):
+        return None
+
+
+@patch("plugins.module_utils.purefa.HAS_PYPURECLIENT", True)
+@patch("plugins.module_utils.purefa.environ")
+class TestTokenLoginLeavesNoFile:
+    """A token login must not leave the bearer token in the working directory."""
+
+    @patch("plugins.module_utils.purefa.flasharray.Client", new=_TokenFileClient)
+    def test_id_token_login(self, mock_environ, tmp_path, monkeypatch):
+        mock_environ.get.return_value = None
+        monkeypatch.chdir(tmp_path)
+
+        system = get_array(_module(id_token="task-jwt"))
+
+        assert os.getcwd() == str(tmp_path)
+        assert os.listdir(str(tmp_path)) == []
+        assert system.built_in != str(tmp_path)
+        assert not os.path.exists(system.built_in)
+        assert system._token_man._access_token_file == os.devnull
+
+    @patch("plugins.module_utils.purefa.flasharray.Client", new=_TokenFileClient)
+    def test_relative_private_key_path_still_resolves(
+        self, mock_environ, tmp_path, monkeypatch
+    ):
+        mock_environ.get.return_value = None
+        monkeypatch.chdir(tmp_path)
+        module = _module(**PRIVATE_KEY_SET)
+        module.params["private_key_file"] = "keys/aap.pem"
+
+        system = get_array(module)
+
+        assert system.kwargs["private_key_file"] == str(tmp_path / "keys" / "aap.pem")
+        assert os.listdir(str(tmp_path)) == []
+
+    @patch("plugins.module_utils.purefa.flasharray.Client")
+    def test_working_directory_restored_when_login_fails(
+        self, mock_client_class, mock_environ, tmp_path, monkeypatch
+    ):
+        mock_environ.get.return_value = None
+        monkeypatch.chdir(tmp_path)
+        mock_client_class.side_effect = RuntimeError("token exchange refused")
+        module = _module(id_token="task-jwt")
+
+        with pytest.raises(SystemExit):
+            get_array(module)
+
+        assert os.getcwd() == str(tmp_path)
+        assert "token exchange refused" in _failure(module)
+
+    @patch("plugins.module_utils.purefa.tempfile.mkdtemp")
+    @patch("plugins.module_utils.purefa.flasharray.Client")
+    def test_api_token_login_does_not_change_directory(
+        self, mock_client_class, mock_mkdtemp, mock_environ
+    ):
+        mock_environ.get.return_value = None
+
+        get_array(_module(api_token="task-token"))
+
+        mock_mkdtemp.assert_not_called()
+
+
+@patch("plugins.module_utils.purefa.HAS_PYPURECLIENT", True)
+@patch("plugins.module_utils.purefa.environ")
+@patch("plugins.module_utils.purefa.flasharray.Client")
+class TestLoginFailure:
+    """An error raised while the client is built is a message, not a traceback."""
+
+    def test_refused_login(self, mock_client_class, mock_environ):
+        mock_environ.get.return_value = None
+        mock_client_class.side_effect = RuntimeError(
+            "Unable to list user for API token."
+        )
+        module = _module(api_token="wrong-token")
+
+        with pytest.raises(SystemExit):
+            get_array(module)
+
+        message = _failure(module)
+        assert message.startswith("FlashArray login to flasharray.example.com failed")
+        assert "Unable to list user for API token." in message
+
+    def test_no_common_rest_version(self, mock_client_class, mock_environ):
+        mock_environ.get.return_value = None
+        mock_client_class.side_effect = ValueError("No compatible REST version found")
+        module = _module(api_token="task-token")
+
+        with pytest.raises(SystemExit):
+            get_array(module)
+
+        message = _failure(module)
+        assert message.startswith("FlashArray login to flasharray.example.com failed")
+        assert "No compatible REST version found" in message
+
+    def test_task_id_token_is_used_with_api_token_in_environment(
+        self, mock_client_class, mock_environ
+    ):
+        mock_environ.get.side_effect = {"PUREFA_API": "env-token"}.get
+
+        get_array(_module(id_token="task-jwt"))
+
+        call_kwargs = mock_client_class.call_args[1]
+        assert call_kwargs["id_token"] == "task-jwt"
+        assert "api_token" not in call_kwargs

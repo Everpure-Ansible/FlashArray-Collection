@@ -600,3 +600,51 @@ class TestSecretOptions:
 
         argument_spec = mock_ansible_module.call_args[0][0]
         assert argument_spec["target_api"]["no_log"] is True
+
+    @patch("plugins.modules.purefa_connect.get_tls_arguments")
+    @patch("plugins.modules.purefa_connect.Client")
+    @patch("plugins.modules.purefa_connect.check_response")
+    @patch("plugins.modules.purefa_connect.patch_with_context")
+    @patch("plugins.modules.purefa_connect.get_with_context")
+    def test_target_login_carries_the_tls_settings(
+        self,
+        mock_get_with_context,
+        mock_patch_with_context,
+        mock_check,
+        mock_client,
+        mock_tls,
+    ):
+        """The target array token is sent over the connection the task asked for"""
+        import pytest
+
+        mock_tls.return_value = {"configuration": "verified"}
+        mock_module = Mock()
+        mock_module.check_mode = True
+        mock_module.exit_json.side_effect = SystemExit(0)
+        mock_module.params = {
+            "context": "",
+            "renew_key": False,
+            "refresh": False,
+            "encrypted": True,
+            "connection": "async-replication",
+            "target_url": "192.168.1.100",
+            "target_api": "api-token",
+        }
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.54"
+        mock_local = Mock()
+        mock_local.name = "local-array"
+        mock_get_with_context.return_value = Mock(items=[mock_local])
+        mock_client.return_value.get_array_connections_connection_key.return_value = (
+            Mock(items=[Mock(connection_key="conn-key-123")])
+        )
+        mock_target = Mock()
+        mock_target.name = "target-array"
+        mock_target.encryption = "unencrypted"
+        mock_target.type = "async-replication"
+
+        with pytest.raises(SystemExit):
+            update_connection(mock_module, mock_array, mock_target)
+
+        mock_tls.assert_called_once_with(mock_module)
+        assert mock_client.call_args[1]["configuration"] == "verified"
