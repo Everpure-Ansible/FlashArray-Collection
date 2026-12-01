@@ -1,0 +1,8 @@
+security_fixes:
+  - "all modules - a task that sets ``id_token`` or ``private_key_file`` no longer logs in with the ``PUREFA_API`` environment variable."
+  - "all modules - a login with ``id_token`` or ``private_key_file`` no longer leaves the access token in a file in the working directory."
+minor_changes:
+  - "all modules - new ``validate_certs`` and ``ca_path`` options verify the FlashArray TLS certificate. Verification stays off by default."
+  - "all modules - setting more than one of ``api_token``, ``id_token`` and ``private_key_file`` in a task now fails; remove the ones not wanted."
+bugfixes:
+  - "all modules - a failed login is reported as a message instead of a traceback."
