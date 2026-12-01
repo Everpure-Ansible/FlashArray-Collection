@@ -580,3 +580,23 @@ class TestEncryptionVersionGate:
 
         mock_patch_with_context.assert_called_once()
         mock_module.exit_json.assert_called_once_with(changed=True)
+
+
+class TestSecretOptions:
+    """Options that carry a secret are never logged"""
+
+    @patch("plugins.modules.purefa_connect.purefa_argument_spec")
+    @patch("plugins.modules.purefa_connect.AnsibleModule")
+    def test_target_api_is_no_log(self, mock_ansible_module, mock_argument_spec):
+        """target_api is declared no_log in the argument spec"""
+        import pytest
+        from plugins.modules.purefa_connect import main
+
+        mock_argument_spec.return_value = {}
+        mock_ansible_module.side_effect = SystemExit(0)
+
+        with pytest.raises(SystemExit):
+            main()
+
+        argument_spec = mock_ansible_module.call_args[0][0]
+        assert argument_spec["target_api"]["no_log"] is True

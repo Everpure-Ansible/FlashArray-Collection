@@ -1144,3 +1144,23 @@ class TestMain:
 
         mock_module.fail_json.assert_not_called()
         mock_create.assert_called_once()
+
+
+class TestSecretOptions:
+    """Options that carry a secret are never logged"""
+
+    @patch("plugins.modules.purefa_snmp.purefa_argument_spec")
+    @patch("plugins.modules.purefa_snmp.AnsibleModule")
+    def test_community_is_no_log(self, mock_ansible_module, mock_argument_spec):
+        """community is declared no_log in the argument spec"""
+        import pytest
+        from plugins.modules.purefa_snmp import main
+
+        mock_argument_spec.return_value = {}
+        mock_ansible_module.side_effect = SystemExit(0)
+
+        with pytest.raises(SystemExit):
+            main()
+
+        argument_spec = mock_ansible_module.call_args[0][0]
+        assert argument_spec["community"]["no_log"] is True

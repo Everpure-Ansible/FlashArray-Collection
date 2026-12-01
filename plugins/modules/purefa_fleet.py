@@ -323,7 +323,7 @@ def main():
                 type="str", default="present", choices=["absent", "present", "create"]
             ),
             member_url=dict(type="str"),
-            member_api=dict(type="str"),
+            member_api=dict(type="str", no_log=True),
             rename=dict(type="str"),
         )
     )

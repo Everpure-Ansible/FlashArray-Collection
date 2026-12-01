@@ -719,3 +719,23 @@ class TestMain:
         main()
 
         mock_module.exit_json.assert_called_once_with(changed=False)
+
+
+class TestSecretOptions:
+    """Options that carry a secret are never logged"""
+
+    @patch("plugins.modules.purefa_fleet.purefa_argument_spec")
+    @patch("plugins.modules.purefa_fleet.AnsibleModule")
+    def test_member_api_is_no_log(self, mock_ansible_module, mock_argument_spec):
+        """member_api is declared no_log in the argument spec"""
+        import pytest
+        from plugins.modules.purefa_fleet import main
+
+        mock_argument_spec.return_value = {}
+        mock_ansible_module.side_effect = SystemExit(0)
+
+        with pytest.raises(SystemExit):
+            main()
+
+        argument_spec = mock_ansible_module.call_args[0][0]
+        assert argument_spec["member_api"]["no_log"] is True

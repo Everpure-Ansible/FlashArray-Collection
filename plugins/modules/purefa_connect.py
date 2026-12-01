@@ -393,7 +393,7 @@ def main():
             connection=dict(type="str", default="async", choices=["async", "sync"]),
             transport=dict(type="str", default="ip", choices=["ip", "fc"]),
             target_url=dict(type="str", required=True),
-            target_api=dict(type="str"),
+            target_api=dict(type="str", no_log=True),
             encrypted=dict(type="bool", default=False),
             renew_key=dict(type="bool", default=False),
             refresh=dict(type="bool", default=False),
