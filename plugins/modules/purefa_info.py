@@ -41,6 +41,10 @@ options:
     elements: str
     required: false
     default: minimum
+notes:
+  - The C(minimum), C(apps) and C(all) subsets return the array's replication
+    connection key in C(default.connection_key). Treat the result as a secret
+    and set C(no_log) on any task that prints it.
 extends_documentation_fragment:
   - everpure.flasharray.everpure.fa
 """
@@ -51,9 +55,9 @@ EXAMPLES = r"""
     fa_url: 10.10.10.2
     api_token: e31060a7-21fc-e277-6240-25983c6c4592
   register: array_info
-- name: show default information
+- name: show the Purity//FA version from the default information
   debug:
-    msg: "{{ array_info['purefa_info']['default'] }}"
+    msg: "{{ array_info['purefa_info']['default']['purity_version'] }}"
 
 - name: collect configuration and capacity information
   everpure.flasharray.purefa_info:

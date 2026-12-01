@@ -239,7 +239,7 @@ def main():
             privacy_passphrase=dict(type="str", no_log=True),
             privacy_protocol=dict(type="str", choices=["AES", "DES"]),
             version=dict(type="str", default="v2c", choices=["v2c", "v3"]),
-            community=dict(type="str"),
+            community=dict(type="str", no_log=True),
         )
     )
 
