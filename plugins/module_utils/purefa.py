@@ -248,11 +248,6 @@ def get_array(module):
             system = flasharray.Client(**arguments)
         else:
             system = _token_login(arguments)
-    except ValueError as exc:
-        module.fail_json(
-            msg="py-pure-client and FlashArray {0} have no REST API version in "
-            "common: {1}".format(target, exc)
-        )
     except Exception as exc:
         module.fail_json(msg="FlashArray login to {0} failed: {1}".format(target, exc))
     try:
