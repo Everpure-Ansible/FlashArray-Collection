@@ -119,6 +119,7 @@ except ImportError:
 from ansible.module_utils.basic import AnsibleModule
 from ansible_collections.everpure.flasharray.plugins.module_utils.purefa import (
     get_array,
+    get_tls_arguments,
     purefa_argument_spec,
 )
 from ansible_collections.everpure.flasharray.plugins.module_utils.version import (
@@ -206,12 +207,14 @@ def add_fleet_members(module, array):
             target=module.params["member_url"],
             api_token=module.params["member_api"],
             user_agent=user_agent,
+            **get_tls_arguments(module),
         )
     else:
         remote_system = flasharray.Client(
             target=module.params["member_url"],
             api_token=module.params["member_api"],
             user_agent=user_agent,
+            **get_tls_arguments(module),
         )
     local_name = list(remote_system.get_arrays().items)[0].name
     members = list(array.get_fleets_members().items)
@@ -268,12 +271,14 @@ def delete_fleet_members(module, array):
             target=module.params["member_url"],
             api_token=module.params["member_api"],
             user_agent=user_agent,
+            **get_tls_arguments(module),
         )
     else:
         remote_system = flasharray.Client(
             target=module.params["member_url"],
             api_token=module.params["member_api"],
             user_agent=user_agent,
+            **get_tls_arguments(module),
         )
     local_name = list(remote_system.get_arrays().items)[0].name
     members = list(array.get_fleets_members().items)

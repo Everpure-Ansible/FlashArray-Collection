@@ -90,11 +90,10 @@ options:
     description:
       - Whether to verify the array's TLS certificate.
       - FlashArrays ship with a self-signed certificate, which does not
-        validate, so this defaults to C(false) to match the behaviour of the
-        rest of this collection. Set it to C(true) on an array that has been
-        given a certificate signed by a trusted CA.
+        validate, so verification is off unless this is C(true), the
+        C(PUREFA_VALIDATE_CERTS) environment variable is true or I(ca_path)
+        is given, as in the rest of this collection.
     type: bool
-    default: false
   use_proxy:
     description:
       - Honour the controller's C(https_proxy) environment like other Ansible
@@ -264,6 +263,7 @@ from os import environ
 from ansible.module_utils.basic import AnsibleModule
 from ansible.module_utils.urls import fetch_url
 from ansible_collections.everpure.flasharray.plugins.module_utils.purefa import (
+    get_tls_settings,
     purefa_argument_spec,
 )
 
@@ -459,6 +459,8 @@ def read_exposition(module):
     url = "https://{0}{1}?namespace={2}".format(
         host, ENDPOINTS[module.params["subset"]], NAMESPACE
     )
+    # fetch_url takes the verification switch from the module parameters
+    module.params["validate_certs"], ca_path = get_tls_settings(module)
     response, info = fetch_url(
         module,
         url,
@@ -466,6 +468,7 @@ def read_exposition(module):
         method="GET",
         use_proxy=module.params["use_proxy"],
         timeout=module.params["timeout"],
+        ca_path=ca_path,
     )
     status = info["status"]
     if status == -1:
@@ -512,7 +515,6 @@ def main():
             labels=dict(type="dict"),
             include_samples=dict(type="bool", default=True),
             raw=dict(type="bool", default=False),
-            validate_certs=dict(type="bool", default=False),
             use_proxy=dict(type="bool", default=True),
             timeout=dict(type="int", default=60),
         )
