@@ -84,6 +84,8 @@ options:
      - List of one or more child devices to be added to a LACP interface
      - Subordinates must be on the same controller, therefore the full device needs
        to be provided.
+     - On an existing interface this is the full list of member ports. Ports not
+       yet in the interface are added and members not listed are removed.
     type: list
     elements: str
     version_added: '1.22.0'
@@ -483,6 +485,63 @@ def _create_subordinates(module, array):
     return subordinates_v1, subordinates_v2
 
 
+def _member_changes(module, array, current):
+    """Member ports to add to and to remove from an existing interface
+
+    Compares the task's I(subordinates) with the member ports the interface
+    has and returns (ports to add, ports to remove). A port to be added is
+    looked up here, so that a wrong name fails the task before anything is
+    written. A port that stays is not looked up: the array stops listing a
+    port once it is the member of a bond, so a current member answers the
+    same way as a port that does not exist.
+    """
+    if not module.params["subordinates"]:
+        return [], []
+    wanted = set(module.params["subordinates"])
+    add = sorted(wanted.difference(current))
+    remove = sorted(set(current).difference(wanted))
+    for port in add:
+        if array.get_network_interfaces(names=[port]).status_code != 200:
+            module.fail_json(
+                msg="Subordinate {0} does not exist or is already a member of "
+                "another interface. Ensure you have specified the "
+                "controller.".format(port)
+            )
+    return add, remove
+
+
+def _update_members(module, array, name, add, remove):
+    """Add and remove member ports of an existing interface
+
+    The additions and the removals are sent as two requests, additions
+    first. The array accepts both lists in one request but then acts on the
+    additions only, and adding first never leaves the interface without a
+    member in between. The subinterfaces field is not used for this: it
+    replaces the member list only when none of the ports given is a member
+    already, and is refused otherwise.
+    """
+    if add:
+        res = array.patch_network_interfaces(
+            names=[name],
+            network=NetworkInterfacePatch(
+                eth=NetworkinterfacepatchEth(
+                    add_subinterfaces=[ReferenceNoId(name=port) for port in add]
+                )
+            ),
+        )
+        check_response(res, module, f"Failed to add member ports to {name}")
+    if remove:
+        res = array.patch_network_interfaces(
+            names=[name],
+            network=NetworkInterfacePatch(
+                eth=NetworkinterfacepatchEth(
+                    remove_subinterfaces=[ReferenceNoId(name=port) for port in remove]
+                )
+            ),
+        )
+        check_response(res, module, f"Failed to remove member ports from {name}")
+
+
 def _create_subinterfaces(module, array):
     subinterfaces_v1 = []
     subinterfaces_v2 = []
@@ -582,10 +641,11 @@ def update_interface(module, array, interface=None, name=None):
         if sorted(new_subinterfaces) != current_state["subinterfaces"]:
             new_state["subinterfaces"] = sorted(new_subinterfaces)
 
-    if module.params["subordinates"]:
-        subordinates = _check_subinterfaces(module, array, name)
-        if sorted(subordinates) != sorted(module.params["subordinates"]):
-            new_state["subinterfaces"] = sorted(module.params["subordinates"])
+    add_members, remove_members = _member_changes(
+        module, array, current_state["subinterfaces"]
+    )
+    if add_members or remove_members:
+        new_state["subinterfaces"] = sorted(module.params["subordinates"])
 
     if module.params["enabled"] != current_state["enabled"]:
         new_state["enabled"] = module.params["enabled"]
@@ -691,6 +751,10 @@ def update_interface(module, array, interface=None, name=None):
                 msg="Removing IP address from a management or app port is not supported"
             )
         if not module.check_mode:
+            # The member ports go first. Of the requests below it is the one
+            # the array is most likely to refuse, and refused here it leaves
+            # the interface as it was.
+            _update_members(module, array, name, add_members, remove_members)
             res = array.patch_network_interfaces(
                 names=[name],
                 network=NetworkInterfacePatch(enabled=new_state["enabled"]),
@@ -713,26 +777,6 @@ def update_interface(module, array, interface=None, name=None):
                     ),
                 )
                 check_response(res, module, f"Failed to update IP settings for {name}")
-                if (
-                    current_state["subinterfaces"] != new_state["subinterfaces"]
-                    and new_state["subinterfaces"] != []
-                ):
-                    new_subs = []
-                    for sub in new_state["subinterfaces"]:
-                        new_subs.append(ReferenceNoId(sub))
-                    res = array.patch_network_interfaces(
-                        names=[name],
-                        network=NetworkInterfacePatch(
-                            eth=NetworkinterfacepatchEth(
-                                subinterfacelist=new_subs,
-                            )
-                        ),
-                    )
-                    check_response(
-                        res,
-                        module,
-                        f"Failed to update subinterfaces for {name}",
-                    )
             else:
                 # The interface has no gateway. Only send the IP settings that
                 # are changing: sending the full set here put None into the
@@ -770,17 +814,6 @@ def update_interface(module, array, interface=None, name=None):
                         module,
                         f"Failed to update IP settings for {name}",
                     )
-                if (
-                    current_state["subinterfaces"] != new_state["subinterfaces"]
-                    and new_state["subinterfaces"] != []
-                ):
-                    res = array.delete_network_interfaces(names=[name])
-                    check_response(
-                        res,
-                        module,
-                        f"Failed to delete network interface {name}",
-                    )
-                    create_interface(module, array)
     # The file server is patched on its own rather than folded into the state
     # comparison above, so that changing only the attachment does not rewrite
     # the interface's IP settings as a side effect
