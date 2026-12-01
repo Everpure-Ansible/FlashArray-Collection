@@ -620,7 +620,9 @@ class TestLoginFailure:
         with pytest.raises(SystemExit):
             get_array(module)
 
-        assert "no REST API version in common" in _failure(module)
+        message = _failure(module)
+        assert message.startswith("FlashArray login to flasharray.example.com failed")
+        assert "No compatible REST version found" in message
 
     def test_task_id_token_is_used_with_api_token_in_environment(
         self, mock_client_class, mock_environ
