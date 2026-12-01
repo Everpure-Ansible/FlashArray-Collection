@@ -558,9 +558,10 @@ class TestTokenLoginLeavesNoFile:
     ):
         mock_environ.get.return_value = None
         monkeypatch.chdir(tmp_path)
-        params = dict(PRIVATE_KEY_SET, private_key_file="keys/aap.pem")
+        module = _module(**PRIVATE_KEY_SET)
+        module.params["private_key_file"] = "keys/aap.pem"
 
-        system = get_array(_module(**params))
+        system = get_array(module)
 
         assert system.kwargs["private_key_file"] == str(tmp_path / "keys" / "aap.pem")
         assert os.listdir(str(tmp_path)) == []
