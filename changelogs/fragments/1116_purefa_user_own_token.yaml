@@ -1,0 +1,5 @@
+security_fixes:
+  - "purefa_user - ``api=true`` on the user whose API token the task is logged in with now fails instead of deleting that token and leaving the user without one."
+bugfixes:
+  - "purefa_user - removing an AD user's references deletes the API token last."
+  - "purefa_user - the ``user_info`` return value is documented and the examples no longer print the new API token."
