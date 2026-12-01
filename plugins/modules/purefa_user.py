@@ -72,7 +72,14 @@ options:
   api:
     description:
     - Define whether to create an API token for this user
-    - Token can be exposed using the I(debug) module
+    - An existing token is replaced, so a task with I(api=true) reports a
+      change on every run.
+    - The new token is returned in C(user_info). It is a credential, so set
+      C(no_log) on the task and do not print the result.
+    - The token the task itself is logged in with cannot be replaced, because
+      the array ends the session of a token that is deleted. Log in as another
+      user, or use M(everpure.flasharray.purefa_token) with the password of the
+      user.
     type: bool
     default: false
   timeout:
@@ -113,9 +120,12 @@ EXAMPLES = r"""
     fa_url: 10.10.10.2
     api_token: e31060a7-21fc-e277-6240-25983c6c4592
   register: result
+  no_log: true
 
-  debug:
-    msg: "API Token: {{ result['user_info']['user_api'] }}"
+- name: Keep the new API token for later tasks
+  ansible.builtin.set_fact:
+    ansible_user_token: "{{ result.user_info }}"
+  no_log: true
 
 - name: Create a realm-scoped user from a custom management access policy, with an API token
   everpure.flasharray.purefa_user:
@@ -126,6 +136,7 @@ EXAMPLES = r"""
     fa_url: 10.10.10.2
     api_token: e31060a7-21fc-e277-6240-25983c6c4592
   register: result
+  no_log: true
 
 - name: Overwrite/add SSH public key for existing user (NOT IDEMPOTENT)
   everpure.flasharray.purefa_user:
@@ -177,12 +188,19 @@ EXAMPLES = r"""
     fa_url: 10.10.10.2
     api_token: e31060a7-21fc-e277-6240-25983c6c4592
   register: result
-
-  debug:
-    msg: "API Token: {{ result['user_info']['user_api'] }}"
+  no_log: true
 """
 
 RETURN = r"""
+user_info:
+  description:
+  - The API token this run created when I(api=true), otherwise the text
+    C(No API token created).
+  - The token is a credential. Set C(no_log) on the task that registers it and
+    on every task that uses it.
+  returned: when a user is created or updated
+  type: str
+  sample: e649f439-49be-3806-f774-a35cbbc4c2d2
 """
 
 
@@ -204,6 +222,7 @@ from ansible.module_utils.basic import AnsibleModule
 from ansible_collections.everpure.flasharray.plugins.module_utils.purefa import (
     get_array,
     purefa_argument_spec,
+    session_api_token,
 )
 from ansible_collections.everpure.flasharray.plugins.module_utils.common import (
     convert_time_to_millisecs,
@@ -234,6 +253,30 @@ def _has_api_token(user):
     """
     token = getattr(user, "api_token", None)
     return bool(getattr(token, "created_at", None) or getattr(token, "token", None))
+
+
+def _fail_on_own_token(module, array, user):
+    """Fail when api=true would replace the token the task is logged in with
+
+    The array ends the session of an API token that is deleted and accepts
+    no second token for a user, so that token cannot be replaced from inside
+    its own session: the user would be left without one. Only the owner is
+    shown a token in clear, every other user's reads back masked.
+    """
+    session_token = session_api_token(module)
+    if not session_token or not _has_api_token(user):
+        return
+    res = array.get_admins(names=[module.params["name"]], expose_api_token=True)
+    if res.status_code != 200:
+        return
+    token = getattr(list(res.items)[0], "api_token", None)
+    if getattr(token, "token", None) == session_token:
+        module.fail_json(
+            msg="The API token of {0} is the one this task is logged in with "
+            "and cannot be replaced from its own session. Log in as another "
+            "user, or use the purefa_token module with the password of "
+            "{0}.".format(module.params["name"])
+        )
 
 
 def _public_key_change(module, user):
@@ -332,6 +375,9 @@ def create_local_user(module, array, user):
                 )
                 check_response(res, module, "Failed to add SSH key")
     else:
+        if module.params["api"]:
+            # Before any write, in check mode as well
+            _fail_on_own_token(module, array, user)
         if module.params["password"] and not module.params["old_password"]:
             # The password cannot be changed, but the other attributes can
             module.warn(
@@ -431,6 +477,7 @@ def update_ad_user(module, array, user):
     api_token = "No API token created"
     api_changed = ssh_changed = False
     if module.params["api"]:
+        _fail_on_own_token(module, array, user)
         api_changed = True
         ttl = convert_time_to_millisecs(module.params["timeout"])
         if not module.check_mode:
@@ -475,13 +522,6 @@ def delete_ad_user(module, array, user):
     """Delete AD User Account references"""
     changed = bool(user)
     if changed and not module.check_mode:
-        if _has_api_token(user):
-            res = array.delete_admins_api_tokens(names=[module.params["name"]])
-            check_response(
-                res,
-                module,
-                f"AD Account {module.params['name']} API token deletion",
-            )
         if hasattr(user, "public_key"):
             res = array.patch_admins(
                 names=[module.params["name"]],
@@ -491,6 +531,15 @@ def delete_ad_user(module, array, user):
                 res,
                 module,
                 f"AD Account {module.params['name']} public key deletion",
+            )
+        # Last: when this is the token the task is logged in with, the array
+        # ends the session and nothing can be sent after it.
+        if _has_api_token(user):
+            res = array.delete_admins_api_tokens(names=[module.params["name"]])
+            check_response(
+                res,
+                module,
+                f"AD Account {module.params['name']} API token deletion",
             )
     module.exit_json(changed=changed)
 
