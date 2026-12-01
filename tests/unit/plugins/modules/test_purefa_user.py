@@ -8,6 +8,7 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import sys
+import pytest
 from unittest.mock import Mock, MagicMock
 
 # Mock external dependencies before importing module
@@ -1299,3 +1300,149 @@ class TestAccessPolicyMain:
             main()
 
         assert "local users only" in mock_module.fail_json.call_args[1]["msg"]
+
+
+def _own_token_array(token="session-token"):
+    """An array whose admin read exposes the token, as it does to its owner"""
+    mock_array = Mock()
+    admin = Mock()
+    admin.api_token.token = token
+    mock_array.get_admins.return_value = Mock(status_code=200, items=[admin])
+    mock_array.post_admins_api_tokens.return_value = _token_response("fresh")
+    return mock_array
+
+
+def _token_user():
+    mock_user = Mock()
+    mock_user.role.name = "readonly"
+    mock_user.api_token.created_at = 1700000000000
+    return mock_user
+
+
+class TestOwnSessionToken:
+    """api: true on the user whose API token opened the session
+
+    Seen on hardware: the array ends the session with the token it deletes
+    and accepts no second token, so the task crashed and left the user
+    without one.
+    """
+
+    PARAMS = {
+        "name": "ansible",
+        "role": None,
+        "password": "new-password",
+        "old_password": "old-password",
+        "api": True,
+        "timeout": "0",
+        "public_key": None,
+    }
+
+    @pytest.mark.parametrize("check_mode", [False, True])
+    @patch("plugins.modules.purefa_user.session_api_token")
+    def test_local_user_fails_before_any_write(self, mock_session_token, check_mode):
+        mock_session_token.return_value = "session-token"
+        mock_module = Mock()
+        mock_module.check_mode = check_mode
+        mock_module.params = dict(self.PARAMS)
+        mock_module.fail_json.side_effect = SystemExit(1)
+        mock_array = _own_token_array()
+
+        with pytest.raises(SystemExit):
+            create_local_user(mock_module, mock_array, user=_token_user())
+
+        mock_array.get_admins.assert_called_once_with(
+            names=["ansible"], expose_api_token=True
+        )
+        assert "purefa_token" in mock_module.fail_json.call_args[1]["msg"]
+        mock_array.delete_admins_api_tokens.assert_not_called()
+        mock_array.post_admins_api_tokens.assert_not_called()
+        mock_array.patch_admins.assert_not_called()
+
+    @patch("plugins.modules.purefa_user.session_api_token")
+    def test_ad_user_fails_before_any_write(self, mock_session_token):
+        mock_session_token.return_value = "session-token"
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = dict(self.PARAMS, name="ad-user", public_key="ssh-rsa AAA")
+        mock_module.fail_json.side_effect = SystemExit(1)
+        mock_array = _own_token_array()
+
+        with pytest.raises(SystemExit):
+            update_ad_user(mock_module, mock_array, user=_token_user())
+
+        mock_array.delete_admins_api_tokens.assert_not_called()
+        mock_array.patch_admins.assert_not_called()
+
+    @patch("plugins.modules.purefa_user.check_response")
+    @patch("plugins.modules.purefa_user.convert_time_to_millisecs")
+    @patch("plugins.modules.purefa_user.session_api_token")
+    def test_token_of_another_user_is_replaced(
+        self, mock_session_token, mock_convert_time, mock_check_response
+    ):
+        """Another user's token reads back masked"""
+        mock_session_token.return_value = "session-token"
+        mock_convert_time.return_value = 0
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = dict(self.PARAMS, password=None, old_password=None)
+        mock_array = _own_token_array(token="****")
+
+        create_local_user(mock_module, mock_array, user=_token_user())
+
+        mock_module.fail_json.assert_not_called()
+        mock_array.delete_admins_api_tokens.assert_called_once_with(names=["ansible"])
+        assert mock_module.exit_json.call_args[1]["user_info"] == "fresh"
+
+    @patch("plugins.modules.purefa_user.check_response")
+    @patch("plugins.modules.purefa_user.convert_time_to_millisecs")
+    @patch("plugins.modules.purefa_user.session_api_token")
+    def test_token_login_never_asks_for_the_token(
+        self, mock_session_token, mock_convert_time, mock_check_response
+    ):
+        """A session opened with id_token or a private key holds no API token"""
+        mock_session_token.return_value = None
+        mock_convert_time.return_value = 0
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = dict(self.PARAMS, password=None, old_password=None)
+        mock_array = _own_token_array()
+
+        create_local_user(mock_module, mock_array, user=_token_user())
+
+        mock_array.get_admins.assert_not_called()
+        mock_array.delete_admins_api_tokens.assert_called_once()
+
+    @patch("plugins.modules.purefa_user.session_api_token")
+    def test_api_false_never_asks_for_the_token(self, mock_session_token):
+        mock_session_token.return_value = "session-token"
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = dict(
+            self.PARAMS, api=False, password=None, old_password=None
+        )
+        mock_array = _own_token_array()
+
+        create_local_user(mock_module, mock_array, user=_token_user())
+
+        mock_array.get_admins.assert_not_called()
+        mock_module.exit_json.assert_called_once()
+
+    @patch("plugins.modules.purefa_user.check_response")
+    def test_delete_ad_user_removes_the_token_last(self, mock_check_response):
+        """The session may end with the token, so nothing can follow its delete"""
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = {"name": "ad-user"}
+        mock_array = Mock()
+        calls = Mock()
+        calls.attach_mock(mock_array.patch_admins, "patch_admins")
+        calls.attach_mock(mock_array.delete_admins_api_tokens, "delete_token")
+        mock_user = _token_user()
+        mock_user.public_key = "****"
+
+        delete_ad_user(mock_module, mock_array, user=mock_user)
+
+        assert [call[0] for call in calls.mock_calls] == [
+            "patch_admins",
+            "delete_token",
+        ]
