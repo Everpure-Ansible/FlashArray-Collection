@@ -1149,3 +1149,59 @@ class TestMain:
         main()
 
         mock_module.exit_json.assert_called_once_with(changed=False)
+
+
+# wave 2 crash tests
+class TestSignFailsCleanly:
+    """state: sign on a missing certificate, or a request the array refuses"""
+
+    PARAMS = {
+        "name": "missing",
+        "common_name": None,
+        "country": None,
+        "email": None,
+        "locality": None,
+        "province": None,
+        "organization": None,
+        "org_unit": None,
+        "export_file": "/tmp/unused.csr",
+    }
+
+    def test_certificate_that_does_not_exist(self):
+        """It was an AttributeError, in check mode too"""
+        import pytest
+        from plugins.modules.purefa_certs import create_csr
+
+        module = Mock()
+        module.check_mode = True
+        module.params = dict(self.PARAMS)
+        module.fail_json.side_effect = SystemExit(1)
+        array = Mock()
+        array.get_certificates.return_value = Mock(
+            status_code=400, spec=["status_code"]
+        )
+
+        with pytest.raises(SystemExit):
+            create_csr(module, array)
+
+        assert "missing does not exist" in module.fail_json.call_args[1]["msg"]
+
+    @patch("plugins.modules.purefa_certs.flasharray")
+    @patch("plugins.modules.purefa_certs.check_response")
+    def test_refused_request_is_reported(self, mock_check_response, mock_flasharray):
+        import pytest
+        from plugins.modules.purefa_certs import create_csr
+
+        mock_check_response.side_effect = SystemExit(1)
+        module = Mock()
+        module.check_mode = False
+        module.params = dict(self.PARAMS, name="management")
+        array = Mock()
+        array.get_certificates.return_value = Mock(status_code=200, items=[Mock()])
+        refused = Mock(status_code=400, spec=["status_code", "errors"])
+        array.post_certificates_certificate_signing_requests.return_value = refused
+
+        with pytest.raises(SystemExit):
+            create_csr(module, array)
+
+        assert mock_check_response.call_args[0][0] is refused

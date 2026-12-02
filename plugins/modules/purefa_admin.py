@@ -42,7 +42,8 @@ options:
     description:
     - Account lockout duration, in seconds, after max_login exceeded
     - Range between 1 second and 90 days (7776000 seconds)
-    - Set to 0 to clear an existing lockout duration.
+    - An existing lockout duration cannot be cleared; C(0) is refused when
+      the array has one.
     - When omitted the current setting is left unchanged.
     type: int
 extends_documentation_fragment:
@@ -106,6 +107,12 @@ def main():
         and not 1 <= module.params["lockout"] <= 7776000
     ):
         module.fail_json(msg="Lockout must be between 1 and 7776000 seconds")
+    if module.params["max_login"] is not None and not (
+        1 <= module.params["max_login"] <= 20
+    ):
+        module.fail_json(
+            msg="max_login must be between 1 and 20; the limit cannot be cleared"
+        )
     array = get_array(module)
     api_version = array.get_rest_version()
     changed = False
@@ -131,8 +138,14 @@ def main():
             min_password = current_settings.min_password_length
         lockout = getattr(current_settings, "lockout_duration", None)
         if module.params["lockout"] is not None:
-            # lockout: 0 clears the duration; the array reports a cleared
-            # duration by omitting the field, so None and 0 are the same state
+            # The array reports no duration by omitting the field, so None
+            # and 0 are the same state
+            if module.params["lockout"] == 0 and lockout:
+                # The SDK model refuses a lockout_duration below 1 second
+                module.fail_json(
+                    msg="lockout cannot be cleared with 0; the minimum "
+                    "lockout is 1 second"
+                )
             if (lockout or 0) != module.params["lockout"] * 1000:
                 changed = True
                 lockout = module.params["lockout"] * 1000
@@ -152,9 +165,7 @@ def main():
                 "single_sign_on_enabled": sso,
                 "min_password_length": min_password,
             }
-            # A lockout of 0 must still be sent, so that it clears the
-            # duration rather than being dropped as a falsy value
-            if lockout is not None:
+            if lockout:
                 settings["lockout_duration"] = lockout
             if max_login:
                 settings["max_login_attempts"] = max_login

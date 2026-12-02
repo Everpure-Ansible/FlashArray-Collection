@@ -161,3 +161,49 @@ class TestDsroleOldCreateRole:
         main()
 
         mock_module.exit_json.assert_called_once_with(changed=False)
+
+
+# wave 2 crash tests
+class TestUpdateRoleKeyword:
+    """The update passed directory_services_roles; the SDK takes directory_service_roles"""
+
+    @patch("plugins.modules.purefa_dsrole_old.DirectoryServiceRole")
+    def test_update_uses_the_sdk_keyword(self, mock_role_model):
+        from plugins.modules.purefa_dsrole_old import update_role
+
+        module = Mock()
+        module.check_mode = False
+        module.params = {"role": "array_admin", "group": "new", "group_base": "ou=new"}
+        array = Mock()
+        array.get_directory_services_roles.return_value = Mock(
+            items=[Mock(group="old", group_base="ou=old")]
+        )
+
+        update_role(module, array)
+
+        call_kwargs = array.patch_directory_services_roles.call_args[1]
+        assert set(call_kwargs) == {"role_names", "directory_service_roles"}
+        assert call_kwargs["directory_service_roles"] is mock_role_model.return_value
+
+    @patch("plugins.modules.purefa_dsrole_old.get_array")
+    @patch("plugins.modules.purefa_dsrole_old.AnsibleModule")
+    def test_rest_2_30_is_sent_to_the_new_module(
+        self, mock_ansible_module, mock_get_array
+    ):
+        """names is required from REST 2.30, which this module never sends"""
+        import pytest
+        from packaging.version import Version
+
+        module = Mock()
+        module.params = {"state": "present", "role": "array_admin"}
+        module.fail_json.side_effect = SystemExit(1)
+        mock_ansible_module.return_value = module
+        mock_get_array.return_value.get_rest_version.return_value = "2.30"
+
+        with patch(
+            "plugins.modules.purefa_dsrole_old.LooseVersion", side_effect=Version
+        ):
+            with pytest.raises(SystemExit):
+                main()
+
+        assert "purefa_dsrole" in module.fail_json.call_args[1]["msg"]

@@ -374,7 +374,12 @@ def create_csr(module, array):
     Output the result to a specified file
     """
     changed = True
-    current_attr = list(array.get_certificates(names=[module.params["name"]]).items)[0]
+    res = array.get_certificates(names=[module.params["name"]])
+    if res.status_code != 200:
+        module.fail_json(
+            msg="Certificate {0} does not exist".format(module.params["name"])
+        )
+    current_attr = list(res.items)[0]
     try:
         if module.params["common_name"] and module.params["common_name"] != getattr(
             current_attr, "common_name", None
@@ -435,11 +440,15 @@ def create_csr(module, array):
             organization=getattr(current_attr, "organization", None),
             organizational_unit=getattr(current_attr, "organizational_unit", None),
         )
-        csr = list(
-            array.post_certificates_certificate_signing_requests(
-                certificate=certificate
-            ).items
-        )[0].certificate_signing_request
+        res = array.post_certificates_certificate_signing_requests(
+            certificate=certificate
+        )
+        check_response(
+            res,
+            module,
+            "Certificate signing request for {0}".format(module.params["name"]),
+        )
+        csr = list(res.items)[0].certificate_signing_request
         with open(module.params["export_file"], "w", encoding="utf-8") as csr_file:
             csr_file.writelines(list(csr))
     module.exit_json(changed=changed)

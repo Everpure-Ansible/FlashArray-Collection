@@ -464,3 +464,35 @@ class TestQaFixes:
         update_tags(mock_module, Mock(), [mock_tag])
 
         mock_module.exit_json.assert_called_once_with(changed=False)
+
+
+# wave 2 crash tests
+class TestEndpointBeforeRest233:
+    """Volume has no protocol_endpoint field before REST 2.33
+
+    Seen with a client pinned to 2.4, 2.26 and 2.32: every run on an
+    existing volume ended in AttributeError.
+    """
+
+    @patch("plugins.modules.purefa_volume_tags.get_with_context")
+    def test_volume_without_the_field_is_not_an_endpoint(self, mock_get_with_context):
+        from plugins.modules.purefa_volume_tags import get_endpoint
+
+        volume = Mock(spec=["name"])
+        mock_get_with_context.return_value = Mock(status_code=200, items=[volume])
+        module = Mock()
+        module.params = {"name": "vol1", "context": ""}
+
+        assert get_endpoint(module, Mock()) is None
+
+    @patch("plugins.modules.purefa_volume_tags.get_with_context")
+    def test_protocol_endpoint_is_still_found(self, mock_get_with_context):
+        from plugins.modules.purefa_volume_tags import get_endpoint
+
+        volume = Mock()
+        volume.protocol_endpoint.container_version = "2"
+        mock_get_with_context.return_value = Mock(status_code=200, items=[volume])
+        module = Mock()
+        module.params = {"name": "pe1", "context": ""}
+
+        assert get_endpoint(module, Mock()) is volume

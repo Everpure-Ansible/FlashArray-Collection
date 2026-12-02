@@ -304,15 +304,14 @@ def delete_fleet_members(module, array):
     module.exit_json(changed=changed)
 
 
-def rename_fleet(module, array):
-    """Rename the fleet"""
+def rename_fleet(module, array, fleet):
+    """Rename the fleet the array is in"""
     changed = False
-    fleet = list(array.get_fleets().items)[0].name
     if module.params["rename"] != fleet:
         changed = True
         if not module.check_mode:
             res = array.patch_fleets(
-                names=[module.params["name"]],
+                names=[fleet],
                 fleet=FleetPatch(name=module.params["rename"]),
             )
             check_response(res, module, "Fleet rename")
@@ -336,7 +335,10 @@ def main():
     required_together = [["member_url", "member_api"]]
 
     module = AnsibleModule(
-        argument_spec, required_together=required_together, supports_check_mode=True
+        argument_spec,
+        required_together=required_together,
+        mutually_exclusive=[["rename", "member_url"]],
+        supports_check_mode=True,
     )
 
     if not HAS_PURESTORAGE:
@@ -358,15 +360,29 @@ def main():
             msg="Fusion is not enabled on this system. "
             "Please speak to Pure Support to enable this feature"
         )
-    elif fleet_res.status_code:
-        fleet = list(fleet_res.items)
+    check_response(fleet_res, module, "Reading the fleet")
+    fleet = list(fleet_res.items)
 
     if state == "create" and not fleet:
         create_fleet(module, array)
     elif state == "present" and module.params["rename"]:
-        rename_fleet(module, array)
+        if not fleet:
+            module.fail_json(
+                msg="This array is not in a fleet, there is none to rename"
+            )
+        rename_fleet(module, array, fleet[0].name)
     elif state == "present" and fleet:
+        if not module.params["member_url"] and module.params["name"] in (
+            None,
+            fleet[0].name,
+        ):
+            # Nothing to add: the fleet named, or the one the array is in, exists
+            module.exit_json(changed=False)
         add_fleet_members(module, array)
+    elif state == "present" and module.params["member_url"]:
+        module.fail_json(
+            msg="This array is not in a fleet. Create one first with state: create"
+        )
     elif state == "absent" and fleet and module.params["member_url"]:
         delete_fleet_members(module, array)
     elif state == "absent" and fleet:

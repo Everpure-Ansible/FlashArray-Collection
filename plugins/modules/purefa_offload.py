@@ -426,7 +426,8 @@ def main():
     api_version = array.get_rest_version()
 
     if (
-        LooseVersion(NO_SNAP2NFS_VERSION) <= LooseVersion(api_version)
+        module.params["state"] == "present"
+        and LooseVersion(NO_SNAP2NFS_VERSION) <= LooseVersion(api_version)
         and module.params["protocol"] == "nfs"
     ):
         module.fail_json(
@@ -470,7 +471,10 @@ def main():
             "Target name must be between 1 and 56 characters (alphanumeric and -) in length "
             "and begin and end with a letter or number. The name must include at least one letter."
         )
-    if module.params["protocol"] in ["s3", "gcp"]:
+    if module.params["state"] == "present" and module.params["protocol"] in [
+        "s3",
+        "gcp",
+    ]:
         if (
             not re.match(r"^[a-z0-9][a-z0-9.\-]*[a-z0-9]$", module.params["bucket"])
             or len(module.params["bucket"]) > 63

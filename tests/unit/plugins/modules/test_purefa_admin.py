@@ -189,7 +189,10 @@ def _run_main(params, current):
     ), patch(
         "plugins.modules.purefa_admin.AdminSettings"
     ) as mock_settings:
-        main()
+        try:
+            main()
+        except SystemExit:
+            pass
     return mock_module, mock_array, mock_settings
 
 
@@ -211,17 +214,38 @@ def _current(sso=False, min_password=1, lockout=None, max_login=None):
 
 
 class TestAdminLockoutClear:
-    """lockout: 0 clears an existing lockout duration"""
+    """lockout: 0 cannot clear a lockout: the SDK refuses less than a second"""
 
-    def test_zero_clears_existing_lockout(self):
+    def test_zero_on_existing_lockout_fails_cleanly(self):
+        """It ended in a pydantic ValidationError before any request"""
         params = {"sso": None, "max_login": None, "min_password": 1, "lockout": 0}
         mock_module, mock_array, mock_settings = _run_main(
             params, _current(lockout=300000)
         )
 
+        assert "cannot be cleared" in mock_module.fail_json.call_args[1]["msg"]
+        mock_settings.assert_not_called()
+        mock_array.patch_admins_settings.assert_not_called()
+
+    def test_zero_on_unset_lockout_is_never_sent(self):
+        params = {"sso": True, "max_login": None, "min_password": 1, "lockout": 0}
+        mock_module, mock_array, mock_settings = _run_main(params, _current())
+
         mock_module.exit_json.assert_called_once_with(changed=True)
-        mock_array.patch_admins_settings.assert_called_once()
-        assert mock_settings.call_args[1]["lockout_duration"] == 0
+        assert "lockout_duration" not in mock_settings.call_args[1]
+
+    def test_max_login_outside_the_sdk_range_fails_cleanly(self):
+        for max_login in (0, 21, -1):
+            params = {
+                "sso": None,
+                "max_login": max_login,
+                "min_password": 1,
+                "lockout": None,
+            }
+            mock_module, mock_array, mock_settings = _run_main(params, _current())
+
+            assert "between 1 and 20" in mock_module.fail_json.call_args[1]["msg"]
+            mock_array.patch_admins_settings.assert_not_called()
 
     def test_zero_on_unset_lockout_is_no_change(self):
         params = {"sso": None, "max_login": None, "min_password": 1, "lockout": 0}
@@ -267,3 +291,21 @@ class TestAdminSso:
 
         mock_module.exit_json.assert_called_once_with(changed=True)
         assert mock_settings.call_args[1]["single_sign_on_enabled"] is True
+
+
+# wave 2 crash tests
+class TestMaxLoginRange:
+    """The limits of the range are accepted"""
+
+    def test_one_and_twenty(self):
+        for max_login in (1, 20):
+            params = {
+                "sso": None,
+                "max_login": max_login,
+                "min_password": 1,
+                "lockout": None,
+            }
+            mock_module, mock_array, mock_settings = _run_main(params, _current())
+
+            mock_module.fail_json.assert_not_called()
+            assert mock_settings.call_args[1]["max_login_attempts"] == max_login
