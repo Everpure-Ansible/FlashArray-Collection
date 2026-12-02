@@ -375,3 +375,33 @@ class TestUpdateVif:
 
         mock_array.patch_network_interfaces.assert_called_once()
         mock_module.exit_json.assert_called_once_with(changed=True)
+
+
+class TestVifWithoutAddress:
+    """An interface created without an address has no address field to read
+
+    Seen on hardware: adding an address to such an interface ended in
+    AttributeError, so it could only be deleted and created again.
+    """
+
+    @patch("plugins.modules.purefa_vlan.check_response")
+    @patch("plugins.modules.purefa_vlan._get_vif")
+    def test_address_is_added(self, mock_get_vif, mock_check_response):
+        from plugins.modules.purefa_vlan import update_vif
+
+        vif = Mock(spec=["name", "enabled", "eth"])
+        vif.name = "ct0.eth0.100"
+        vif.enabled = True
+        vif.eth = Mock(spec=["subtype"])
+        mock_get_vif.return_value = vif
+        module = Mock()
+        module.check_mode = False
+        module.params = {"address": "10.0.0.20", "enabled": True}
+        array = Mock()
+        interface = Mock()
+        interface.name = "ct0.eth0"
+
+        update_vif(module, array, interface, Mock(vlan=100))
+
+        array.patch_network_interfaces.assert_called_once()
+        module.exit_json.assert_called_once_with(changed=True)

@@ -187,7 +187,10 @@ def update_vif(module, array, interface, subnet):
     vif_info = _get_vif(array, interface, subnet)
     vif_name = vif_info.name
     if module.params["address"]:
-        if module.params["address"] != vif_info.eth.address:
+        # An interface created without an address has none to read
+        if module.params["address"] != getattr(
+            getattr(vif_info, "eth", None), "address", None
+        ):
             changed = True
             if not module.check_mode:
                 res = array.patch_network_interfaces(
