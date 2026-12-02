@@ -23,6 +23,7 @@ from plugins.module_utils.common import (
     _findstr,
     human_to_bytes,
     human_to_real,
+    parse_size,
     convert_to_millisecs,
     convert_time_to_millisecs,
 )
@@ -236,3 +237,68 @@ class TestConvertTimeToMillisecs:
         """Test that non-numeric value causes exception and returns 0."""
         assert convert_time_to_millisecs("abcd") == 0
         assert convert_time_to_millisecs("x.yw") == 0
+
+
+# wave 2 size tests
+class _SizeModule:
+    """The two things parse_size uses from a module"""
+
+    def __init__(self, **params):
+        self.params = params
+        self.failure = None
+
+    def fail_json(self, msg):
+        self.failure = msg
+        raise SystemExit(1)
+
+
+class TestParseSize:
+    """A size that cannot be read is a failure that names the option
+
+    human_to_bytes returns 0 for it, which the modules took for "not given"
+    or sent on to the array.
+    """
+
+    def test_readable_sizes(self):
+        for text, expected in (
+            ("512", 512),
+            ("10G", 10737418240),
+            ("1p", 1125899906842624),
+            ("1024K", 1048576),
+        ):
+            assert parse_size(_SizeModule(size=text), "size") == expected
+
+    def test_unreadable_sizes_fail(self):
+        for text in ("1.5T", "10GB", "1TB", " 1G", "", "abc", "G", "-1G"):
+            module = _SizeModule(quota=text)
+            try:
+                parse_size(module, "quota")
+            except SystemExit:
+                pass
+            assert module.failure is not None, text
+            assert module.failure.startswith("quota '%s' is not a number" % text)
+
+    def test_minimum(self):
+        module = _SizeModule(quota="512K")
+        try:
+            parse_size(module, "quota", minimum=1048576)
+        except SystemExit:
+            pass
+        assert "below the minimum of 1048576 bytes" in module.failure
+        assert parse_size(_SizeModule(quota="1M"), "quota", minimum=1048576) == 1048576
+
+    def test_multiple(self):
+        module = _SizeModule(quota="1048577")
+        try:
+            parse_size(module, "quota", multiple=512)
+        except SystemExit:
+            pass
+        assert "not a multiple of 512 bytes" in module.failure
+        assert parse_size(_SizeModule(quota="2M"), "quota", multiple=512) == 2097152
+
+
+class TestHumanToRealEmpty:
+    """An empty string was an IndexError: iops_qos "" asks to clear the limit"""
+
+    def test_empty_string(self):
+        assert human_to_real("") == 0

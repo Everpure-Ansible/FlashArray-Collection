@@ -45,6 +45,7 @@ options:
     description:
       - Logical quota limit of the realm in K, M, G, T or P units, or bytes.
       - This must be a multiple of 512.
+      - C(0) or an empty string removes the quota.
     type: str
   bw_qos:
     description:
@@ -214,6 +215,7 @@ from ansible_collections.everpure.flasharray.plugins.module_utils.purefa import 
 from ansible_collections.everpure.flasharray.plugins.module_utils.common import (
     human_to_bytes,
     human_to_real,
+    parse_size,
 )
 from ansible_collections.everpure.flasharray.plugins.module_utils.version import (
     LooseVersion,
@@ -362,11 +364,18 @@ def rename_realm(module, array):
     module.exit_json(changed=changed)
 
 
+def quota_clear_requested(module):
+    """True when the quota option asks for the quota to be removed"""
+    quota = module.params["quota"]
+    return quota is not None and str(quota).strip() in ("", "0")
+
+
 def make_realm(module, array):
     """Create Realm"""
     changed = True
     realm = {}
-    if module.params["quota"]:
+    # A new realm has no quota to remove
+    if module.params["quota"] and not quota_clear_requested(module):
         quota = int(human_to_bytes(module.params["quota"]))
         if quota % 512 != 0:
             module.fail_json(msg="Quota not a multiple of 512 bytes")
@@ -405,8 +414,21 @@ def update_realm(module, array):
                 realm=RealmPatch(qos=qos_model(module, changes)),
             )
             check_response(res, module, f"Realm {module.params['name']} QoS change")
-    if module.params["quota"]:
-        if int(human_to_bytes(module.params["quota"])) != realm.quota_limit:
+    current_quota = getattr(realm, "quota_limit", None)
+    if quota_clear_requested(module):
+        # The array removes a quota when quota_limit is an empty string
+        if current_quota:
+            changed = True
+            if not module.check_mode:
+                res = array.patch_realms(
+                    names=[module.params["name"]],
+                    realm=RealmPatch(quota_limit=""),
+                )
+                check_response(
+                    res, module, f"Realm {module.params['name']} quota removal"
+                )
+    elif module.params["quota"]:
+        if int(human_to_bytes(module.params["quota"])) != current_quota:
             if int(human_to_bytes(module.params["quota"])) % 512 == 0:
                 changed = True
                 if not module.check_mode:
@@ -493,6 +515,9 @@ def main():
     module = AnsibleModule(argument_spec, supports_check_mode=True)
 
     state = module.params["state"]
+    if not quota_clear_requested(module) and module.params["quota"] is not None:
+        # Before any request, and in check mode too
+        parse_size(module, "quota", minimum=1048576, multiple=512)
     array = get_array(module)
     api_version = array.get_rest_version()
     if LooseVersion(MINIMUM_API_VERSION) > LooseVersion(api_version):

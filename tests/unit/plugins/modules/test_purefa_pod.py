@@ -3365,3 +3365,32 @@ class TestUndoPodOrder:
             "test-pod.undo-demote.10",
             "test-pod.undo-demote.100",
         ]
+
+
+# wave 2 size tests
+class TestUnreadableQuotaFailsBeforeAnyRequest:
+    """quota is validated before the array is contacted, in check mode too"""
+
+    @patch("plugins.modules.purefa_pod.get_array")
+    @patch("plugins.modules.purefa_pod.parse_size")
+    @patch("plugins.modules.purefa_pod.AnsibleModule")
+    def test_validation_precedes_the_login(
+        self, mock_ansible_module, mock_parse_size, mock_get_array
+    ):
+        import pytest
+        from plugins.modules.purefa_pod import main
+
+        mock_parse_size.side_effect = SystemExit(1)
+        module = MagicMock()
+        module.check_mode = True
+        params = {"state": "present"}
+        params["quota"] = "10GB"
+        module.params.__getitem__.side_effect = params.get
+        module.params.get.side_effect = params.get
+        mock_ansible_module.return_value = module
+
+        with pytest.raises(SystemExit):
+            main()
+
+        assert mock_parse_size.call_args[0][:2] == (module, "quota")
+        mock_get_array.assert_not_called()
