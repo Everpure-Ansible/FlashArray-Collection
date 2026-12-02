@@ -1,0 +1,5 @@
+bugfixes:
+  - "purefa_volume, purefa_pod, purefa_realm, purefa_policy - a size or quota that cannot be read, such as ``1.5T`` or ``10GB``, now fails instead of being treated as 0; use a whole number followed by K, M, G, T or P."
+  - "purefa_pod, purefa_realm - a quota below 1M fails with a message instead of a traceback."
+  - "purefa_realm - a ``quota`` of ``0`` or an empty string removes the quota."
+  - "purefa_volume - an empty ``iops_qos`` no longer ends in a traceback."

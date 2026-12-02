@@ -366,6 +366,7 @@ from ansible_collections.everpure.flasharray.plugins.module_utils.purefa import 
 from ansible_collections.everpure.flasharray.plugins.module_utils.common import (
     human_to_bytes,
     human_to_real,
+    parse_size,
 )
 from ansible_collections.everpure.flasharray.plugins.module_utils.version import (
     LooseVersion,
@@ -1720,6 +1721,10 @@ def main():
     iops_qos_size = False
     state = module.params["state"]
     destroyed = False
+    if module.params["size"]:
+        # Before any request: an unreadable size parsed to 0, which left an
+        # existing volume untouched and reported ok
+        parse_size(module, "size")
     array = get_array(module)
     volume = get_volume(module, array)
     api_version = array.get_rest_version()

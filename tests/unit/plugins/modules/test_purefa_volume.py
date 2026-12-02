@@ -7776,3 +7776,32 @@ class TestCreateMultiVolumeQosZeroFacts:
         assert volfact["vol"]["iops_limit"] == 5000
         # only the IOPs limit was requested from the array
         assert mock_qos.call_args[1] == {"iops_limit": 5000}
+
+
+# wave 2 size tests
+class TestUnreadableSizeFailsBeforeAnyRequest:
+    """size is validated before the array is contacted, in check mode too"""
+
+    @patch("plugins.modules.purefa_volume.get_array")
+    @patch("plugins.modules.purefa_volume.parse_size")
+    @patch("plugins.modules.purefa_volume.AnsibleModule")
+    def test_validation_precedes_the_login(
+        self, mock_ansible_module, mock_parse_size, mock_get_array
+    ):
+        import pytest
+        from plugins.modules.purefa_volume import main
+
+        mock_parse_size.side_effect = SystemExit(1)
+        module = MagicMock()
+        module.check_mode = True
+        params = {"state": "present"}
+        params["size"] = "1.5T"
+        module.params.__getitem__.side_effect = params.get
+        module.params.get.side_effect = params.get
+        mock_ansible_module.return_value = module
+
+        with pytest.raises(SystemExit):
+            main()
+
+        assert mock_parse_size.call_args[0][:2] == (module, "size")
+        mock_get_array.assert_not_called()

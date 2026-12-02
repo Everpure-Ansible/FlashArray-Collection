@@ -5134,3 +5134,32 @@ class TestUpdateNfsVersionNeedsRules:
 
         mock_array.patch_policies_nfs.assert_not_called()
         mock_module.exit_json.assert_called_once_with(changed=False)
+
+
+# wave 2 size tests
+class TestUnreadableQuotaLimitFailsBeforeAnyRequest:
+    """quota_limit is validated before the array is contacted, in check mode too"""
+
+    @patch("plugins.modules.purefa_policy.get_array")
+    @patch("plugins.modules.purefa_policy.parse_size")
+    @patch("plugins.modules.purefa_policy.AnsibleModule")
+    def test_validation_precedes_the_login(
+        self, mock_ansible_module, mock_parse_size, mock_get_array
+    ):
+        import pytest
+        from plugins.modules.purefa_policy import main
+
+        mock_parse_size.side_effect = SystemExit(1)
+        module = MagicMock()
+        module.check_mode = True
+        params = {"state": "present", "policy": "quota"}
+        params["quota_limit"] = "10GB"
+        module.params.__getitem__.side_effect = params.get
+        module.params.get.side_effect = params.get
+        mock_ansible_module.return_value = module
+
+        with pytest.raises(SystemExit):
+            main()
+
+        assert mock_parse_size.call_args[0][:2] == (module, "quota_limit")
+        mock_get_array.assert_not_called()

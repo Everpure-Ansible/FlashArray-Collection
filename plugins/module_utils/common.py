@@ -66,11 +66,44 @@ def human_to_bytes(size):
     return bytes
 
 
+def parse_size(module, option, minimum=None, multiple=None):
+    """Return the bytes of a size option, failing with its name when unreadable
+
+    human_to_bytes returns 0 for a value it cannot read ("1.5T", "10GB",
+    " 1G"), which callers took for "not given" or passed on to the array.
+    """
+    value = module.params[option]
+    text = str(value)
+    if not (
+        text.isdigit() or (text[:-1].isdigit() and text[-1:].upper() in tuple("KMGTP"))
+    ):
+        module.fail_json(
+            msg="{0} '{1}' is not a number of bytes, or a whole number followed "
+            "by K, M, G, T or P".format(option, value)
+        )
+    size = human_to_bytes(text)
+    if minimum is not None and size < minimum:
+        module.fail_json(
+            msg="{0} '{1}' is below the minimum of {2} bytes".format(
+                option, value, minimum
+            )
+        )
+    if multiple is not None and size % multiple:
+        module.fail_json(
+            msg="{0} '{1}' is not a multiple of {2} bytes".format(
+                option, value, multiple
+            )
+        )
+    return size
+
+
 def human_to_real(iops):
     """Given a human-readable string (e.g. 2K, 30M IOPs),
     return the real number.  Will return 0 if the argument has
     unexpected form.
     """
+    if not iops:
+        return 0
     digit = iops[:-1]
     unit = iops[-1].upper()
     if unit.isdigit():

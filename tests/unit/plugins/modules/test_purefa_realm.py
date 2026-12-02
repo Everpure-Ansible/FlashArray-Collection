@@ -938,3 +938,90 @@ class TestRenameRepeat:
 
         mock_array.post_realms.assert_not_called()
         mock_module.exit_json.assert_called_once_with(changed=False)
+
+
+# wave 2 size tests
+class TestRealmQuotaRemoval:
+    """quota "" was ignored and "0" ended in an SDK validation error"""
+
+    @staticmethod
+    def _realm(quota_limit):
+        realm = Mock()
+        realm.quota_limit = quota_limit
+        realm.qos = Mock()
+        realm.qos.bandwidth_limit = 0
+        realm.qos.iops_limit = 0
+        return realm
+
+    def _update(self, quota, current, check_mode=False):
+        module = Mock()
+        module.check_mode = check_mode
+        module.params = realm_params(quota=quota)
+        array = Mock()
+        array.get_realms.return_value = Mock(items=[self._realm(current)])
+        with patch("plugins.modules.purefa_realm.check_response"), patch(
+            "plugins.modules.purefa_realm.RealmPatch"
+        ) as mock_patch:
+            update_realm(module, array)
+        return module, array, mock_patch
+
+    def test_zero_and_empty_remove_an_existing_quota(self):
+        for quota in ("0", ""):
+            module, array, mock_patch = self._update(quota, 1073741824)
+
+            mock_patch.assert_called_once_with(quota_limit="")
+            array.patch_realms.assert_called_once()
+            module.exit_json.assert_called_once_with(changed=True)
+
+    def test_nothing_to_remove_is_no_change(self):
+        for current in (None, 0):
+            module, array, mock_patch = self._update("0", current)
+
+            array.patch_realms.assert_not_called()
+            module.exit_json.assert_called_once_with(changed=False)
+
+    def test_removal_in_check_mode_sends_nothing(self):
+        module, array, mock_patch = self._update("0", 1073741824, check_mode=True)
+
+        array.patch_realms.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @patch("plugins.modules.purefa_realm.check_response")
+    def test_new_realm_with_quota_zero_has_no_quota(self, mock_check_response):
+        module = Mock()
+        module.check_mode = False
+        module.params = realm_params(name="new-realm", quota="0")
+        array = Mock()
+
+        make_realm(module, array)
+
+        module.fail_json.assert_not_called()
+        array.post_realms.assert_called_once_with(names=["new-realm"])
+
+
+class TestUnreadableQuotaFailsBeforeAnyRequest:
+    """quota is validated before the array is contacted, in check mode too"""
+
+    @patch("plugins.modules.purefa_realm.get_array")
+    @patch("plugins.modules.purefa_realm.parse_size")
+    @patch("plugins.modules.purefa_realm.AnsibleModule")
+    def test_validation_precedes_the_login(
+        self, mock_ansible_module, mock_parse_size, mock_get_array
+    ):
+        import pytest
+        from plugins.modules.purefa_realm import main
+
+        mock_parse_size.side_effect = SystemExit(1)
+        module = MagicMock()
+        module.check_mode = True
+        params = {"state": "present"}
+        params["quota"] = "10GB"
+        module.params.__getitem__.side_effect = params.get
+        module.params.get.side_effect = params.get
+        mock_ansible_module.return_value = module
+
+        with pytest.raises(SystemExit):
+            main()
+
+        assert mock_parse_size.call_args[0][:2] == (module, "quota")
+        mock_get_array.assert_not_called()

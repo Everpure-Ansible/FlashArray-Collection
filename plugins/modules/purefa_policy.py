@@ -528,6 +528,7 @@ from ansible_collections.everpure.flasharray.plugins.module_utils.version import
 )
 from ansible_collections.everpure.flasharray.plugins.module_utils.common import (
     human_to_bytes,
+    parse_size,
     convert_to_millisecs,
     convert_time_to_millisecs,
 )
@@ -2491,6 +2492,10 @@ def main():
     if not HAS_PURESTORAGE:
         module.fail_json(msg="py-pure-client sdk is required for this module")
 
+    if module.params["policy"] == "quota" and module.params["quota_limit"]:
+        # Before any request: an unreadable limit parsed to 0, so the policy
+        # was created and its rule then refused
+        parse_size(module, "quota_limit")
     array = get_array(module)
     api_version = array.get_rest_version()
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):

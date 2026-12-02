@@ -280,6 +280,7 @@ from ansible_collections.everpure.flasharray.plugins.module_utils.purefa import 
 )
 from ansible_collections.everpure.flasharray.plugins.module_utils.common import (
     human_to_bytes,
+    parse_size,
 )
 from ansible_collections.everpure.flasharray.plugins.module_utils.version import (
     LooseVersion,
@@ -1218,6 +1219,11 @@ def main():
     )
 
     state = module.params["state"]
+    quota = module.params.get("quota")
+    if quota is not None and str(quota).strip() not in ("", "0"):
+        # Before any request: an unreadable quota was taken for "not given"
+        # and one below 1M ended in an SDK validation error
+        parse_size(module, "quota", minimum=1048576)
     array = get_array(module)
 
     if module.params.get("realm"):
