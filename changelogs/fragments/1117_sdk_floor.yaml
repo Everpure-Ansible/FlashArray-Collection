@@ -1,0 +1,2 @@
+minor_changes:
+  - "all modules - py-pure-client 1.95.0 or later is now required; a task fails with the required and the installed version when it is older."

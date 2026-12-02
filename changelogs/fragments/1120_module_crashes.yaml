@@ -1,0 +1,9 @@
+bugfixes:
+  - "purefa_pgsnap - ``suffix=latest`` restores from the newest snapshot that is not destroyed and fails with a message when the group has none."
+  - "purefa_certs - ``state=sign`` on a certificate that does not exist fails with a message instead of a traceback."
+  - "purefa_offload - ``state=absent`` no longer fails on the NFS check or without a ``bucket``."
+  - "purefa_admin - ``max_login`` outside 1 to 20, and ``lockout=0`` on an array that has a lockout, now fail because the array cannot clear either; remove the option to leave the setting alone."
+  - "purefa_fleet - a rename on an array that is in no fleet no longer ends in a traceback, and ``rename`` and ``member_url`` are mutually exclusive."
+  - "purefa_fleet - adding a member on an array that is in no fleet now fails instead of reporting ok; create the fleet first."
+  - "purefa_volume_tags - no longer fails on an existing volume on arrays before REST 2.33."
+  - "purefa_dsrole_old - updating a role no longer fails on an unknown keyword."

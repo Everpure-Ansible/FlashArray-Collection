@@ -1,0 +1,8 @@
+bugfixes:
+  - "purefa_info - the ``config`` subset no longer fails when a directory role mapping uses a management access policy."
+  - "purefa_info - the ``pgroups`` subset no longer fails on a protection group with a non-daily retention period or one that keeps snapshots forever."
+  - "purefa_info - the ``interfaces`` subset lists every port instead of only ports with a Fibre Channel WWN."
+  - "purefa_info - subsets no longer fail on fields the array or an older REST version leaves out."
+  - "purefa_pgsched - no longer fails on a protection group with a non-daily retention period or one that keeps snapshots forever."
+minor_changes:
+  - "purefa_info - protection group retention returns ``per_period`` and ``period_length_ms``, directory role mappings return ``role`` and ``management_access_policies``, and pods return ``mediator_status`` for each array."
