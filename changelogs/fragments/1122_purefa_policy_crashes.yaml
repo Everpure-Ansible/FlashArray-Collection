@@ -1,0 +1,7 @@
+bugfixes:
+  - "purefa_policy - a snapshot rule without ``snap_every`` and ``snap_keep_for`` fails before the policy is created."
+  - "purefa_policy - ``snap_at`` accepts an hour from 0 to 23, and a value that is not an hour now fails instead of being stored as another hour."
+  - "purefa_policy - a policy of another type under the same name fails with a message instead of a traceback."
+  - "purefa_policy - a password policy update sends only the settings that change, an age of 0 switches the rule off, and values outside the array's range fail before any request."
+  - "purefa_policy - check mode reports the same result as a real run when a password policy is deleted, created or renamed."
+  - "purefa_policy - changing an NFS, snapshot or quota rule in place fails with the required Purity//FA release on an array that cannot do it."
