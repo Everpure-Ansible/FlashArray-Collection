@@ -2555,7 +2555,7 @@ class TestRestorePgsnapshotAll:
         mock_snap = Mock()
         mock_snap.suffix = "snap-actual"
         mock_array.get_protection_group_snapshots.return_value = Mock(
-            items=iter([mock_snap])
+            status_code=200, items=iter([mock_snap])
         )
         # Target doesn't exist
         mock_array.get_protection_groups.return_value = Mock(
@@ -2901,3 +2901,63 @@ class TestQaFixes:
         call_kwargs = mock_array.post_volumes.call_args[1]
         assert call_kwargs["with_default_protection"] is False
         assert call_kwargs["names"] == ["restored_vol"]
+
+
+# wave 2 crash tests
+class TestLatestSuffix:
+    """suffix: latest took the last row of the listing, whatever it was"""
+
+    @staticmethod
+    def _snapshot(suffix, created, destroyed=False):
+        snapshot = Mock()
+        snapshot.suffix = suffix
+        snapshot.created = created
+        snapshot.destroyed = destroyed
+        return snapshot
+
+    def _module(self):
+        module = Mock()
+        module.params = {"name": "pg1", "context": ""}
+        module.fail_json.side_effect = SystemExit(1)
+        return module
+
+    @patch("plugins.modules.purefa_pgsnap.get_with_context")
+    def test_newest_live_snapshot_is_chosen(self, mock_get_with_context):
+        from plugins.modules.purefa_pgsnap import _latest_suffix
+
+        mock_get_with_context.return_value = Mock(
+            status_code=200,
+            items=[
+                self._snapshot("middle", 2000),
+                self._snapshot("newest-but-destroyed", 3000, destroyed=True),
+                self._snapshot("oldest", 1000),
+            ],
+        )
+
+        assert _latest_suffix(self._module(), Mock()) == "middle"
+
+    @patch("plugins.modules.purefa_pgsnap.get_with_context")
+    def test_group_without_a_live_snapshot_fails_cleanly(self, mock_get_with_context):
+        """An empty listing was an IndexError, in check mode too"""
+        import pytest
+        from plugins.modules.purefa_pgsnap import _latest_suffix
+
+        for items in ([], [self._snapshot("gone", 1000, destroyed=True)]):
+            mock_get_with_context.return_value = Mock(status_code=200, items=items)
+            module = self._module()
+
+            with pytest.raises(SystemExit):
+                _latest_suffix(module, Mock())
+
+            assert "no snapshot to restore" in module.fail_json.call_args[1]["msg"]
+
+    @patch("plugins.modules.purefa_pgsnap.get_with_context")
+    def test_refused_listing_fails_cleanly(self, mock_get_with_context):
+        import pytest
+        from plugins.modules.purefa_pgsnap import _latest_suffix
+
+        mock_get_with_context.return_value = Mock(status_code=400, spec=["status_code"])
+        module = self._module()
+
+        with pytest.raises(SystemExit):
+            _latest_suffix(module, Mock())

@@ -1133,3 +1133,58 @@ class TestMainFunction:
 
         mock_module.fail_json.assert_called_once()
         assert "Limit of 1" in mock_module.fail_json.call_args[1]["msg"]
+
+
+# wave 2 crash tests
+class TestAbsentNeedsNoProtocolOrBucket:
+    """state: absent failed on the NFS check or crashed on a missing bucket"""
+
+    def _run(self, protocol, target):
+        from plugins.modules.purefa_offload import main
+
+        module = Mock()
+        module.params = {
+            "name": "test-offload",
+            "state": "absent",
+            "protocol": protocol,
+            "access_key": None,
+            "secret": None,
+            "bucket": None,
+            "account": None,
+            "address": None,
+            "share": None,
+            "profile": None,
+            "context": "",
+        }
+        module.fail_json.side_effect = SystemExit(1)
+        array = Mock()
+        array.get_rest_version.return_value = "2.54"
+        with patch(
+            "plugins.modules.purefa_offload.AnsibleModule", return_value=module
+        ), patch("plugins.modules.purefa_offload.get_array", return_value=array), patch(
+            "plugins.modules.purefa_offload.get_target", return_value=target
+        ), patch(
+            "plugins.modules.purefa_offload.delete_offload"
+        ) as mock_delete:
+            main()
+        return module, mock_delete
+
+    def test_delete_with_the_default_protocol(self):
+        """NFS targets cannot be created from Purity 6.6.0, but can be removed"""
+        module, mock_delete = self._run("nfs", Mock())
+
+        module.fail_json.assert_not_called()
+        mock_delete.assert_called_once()
+
+    def test_delete_s3_or_gcp_without_a_bucket(self):
+        for protocol in ("s3", "gcp"):
+            module, mock_delete = self._run(protocol, Mock())
+
+            module.fail_json.assert_not_called()
+            mock_delete.assert_called_once()
+
+    def test_absent_target_is_no_change(self):
+        module, mock_delete = self._run("s3", None)
+
+        mock_delete.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)

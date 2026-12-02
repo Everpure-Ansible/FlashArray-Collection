@@ -115,7 +115,7 @@ class TestRenameFleet:
         mock_fleet.name = "current-fleet"
         mock_array.get_fleets.return_value = Mock(items=[mock_fleet])
 
-        rename_fleet(mock_module, mock_array)
+        rename_fleet(mock_module, mock_array, "current-fleet")
 
         mock_module.exit_json.assert_called_once_with(changed=False)
 
@@ -129,7 +129,7 @@ class TestRenameFleet:
         mock_fleet.name = "old-fleet"
         mock_array.get_fleets.return_value = Mock(items=[mock_fleet])
 
-        rename_fleet(mock_module, mock_array)
+        rename_fleet(mock_module, mock_array, "old-fleet")
 
         mock_module.exit_json.assert_called_once_with(changed=True)
 
@@ -145,9 +145,11 @@ class TestRenameFleet:
         mock_array.get_fleets.return_value = Mock(items=[mock_fleet])
         mock_array.patch_fleets.return_value = Mock(status_code=200)
 
-        rename_fleet(mock_module, mock_array)
+        rename_fleet(mock_module, mock_array, "old-fleet")
 
         mock_array.patch_fleets.assert_called_once()
+        # The fleet is addressed by the name the array reports
+        assert mock_array.patch_fleets.call_args[1]["names"] == ["old-fleet"]
         mock_module.exit_json.assert_called_once_with(changed=True)
 
 
@@ -771,3 +773,110 @@ class TestSecretOptions:
 
         mock_tls.assert_called_once_with(mock_module)
         assert mock_flasharray.Client.call_args[1]["configuration"] == "verified"
+
+
+# wave 2 crash tests
+class TestFleetDispatch:
+    """What main() does with the state, the options and the fleet it finds"""
+
+    def _run(self, params, fleets, status=200, check_response=None):
+        from plugins.modules.purefa_fleet import main
+
+        module = Mock()
+        module.params = {
+            "state": "present",
+            "name": None,
+            "rename": None,
+            "member_url": None,
+            "member_api": None,
+        }
+        module.params.update(params)
+        module.fail_json.side_effect = SystemExit(1)
+        module.exit_json.side_effect = SystemExit(0)
+        array = Mock()
+        array.get_rest_version.return_value = "2.40"
+        array.get_fleets.return_value = Mock(status_code=status, items=fleets)
+        patches = [
+            patch("plugins.modules.purefa_fleet.AnsibleModule", return_value=module),
+            patch("plugins.modules.purefa_fleet.get_array", return_value=array),
+            patch("plugins.modules.purefa_fleet.HAS_PURESTORAGE", True),
+            patch(
+                "plugins.modules.purefa_fleet.LooseVersion",
+                side_effect=lambda x: float(x) if x else 0.0,
+            ),
+            patch(
+                "plugins.modules.purefa_fleet.check_response",
+                side_effect=check_response,
+            ),
+            patch("plugins.modules.purefa_fleet.add_fleet_members"),
+            patch("plugins.modules.purefa_fleet.rename_fleet"),
+        ]
+        started = [item.start() for item in patches]
+        try:
+            main()
+        except SystemExit:
+            pass
+        finally:
+            for item in patches:
+                item.stop()
+        return module, started
+
+    @staticmethod
+    def _fleet(name="fleet1"):
+        fleet = Mock()
+        fleet.name = name
+        return fleet
+
+    def test_rename_on_an_array_in_no_fleet_fails_cleanly(self):
+        """It was an IndexError"""
+        module, started = self._run({"rename": "new-name"}, [])
+
+        assert "not in a fleet" in module.fail_json.call_args[1]["msg"]
+        started[6].assert_not_called()
+
+    def test_rename_uses_the_fleet_the_array_is_in(self):
+        module, started = self._run({"rename": "new-name"}, [self._fleet("fleet1")])
+
+        assert started[6].call_args[0][2] == "fleet1"
+
+    def test_adding_a_member_on_an_array_in_no_fleet_fails(self):
+        """It reported ok and did nothing"""
+        module, started = self._run(
+            {"name": "fleet1", "member_url": "array2", "member_api": "token"}, []
+        )
+
+        assert "state: create" in module.fail_json.call_args[1]["msg"]
+        started[5].assert_not_called()
+
+    def test_present_with_only_the_name_of_the_existing_fleet(self):
+        """It failed with missing required arguments"""
+        for name in ("fleet1", None):
+            module, started = self._run({"name": name}, [self._fleet("fleet1")])
+
+            module.exit_json.assert_called_once_with(changed=False)
+            module.fail_json.assert_not_called()
+            started[5].assert_not_called()
+
+    def test_member_is_added_when_given(self):
+        module, started = self._run(
+            {"name": "fleet1", "member_url": "array2", "member_api": "token"},
+            [self._fleet("fleet1")],
+        )
+
+        started[5].assert_called_once()
+
+    def test_refused_fleet_read_is_reported(self):
+        """Any answer but 200 or 404 was an AttributeError"""
+        module, started = self._run(
+            {"name": "fleet1"}, None, status=403, check_response=SystemExit(1)
+        )
+
+        assert started[4].call_args[0][0].status_code == 403
+        module.exit_json.assert_not_called()
+
+    def test_rename_and_member_are_mutually_exclusive(self):
+        module, started = self._run({"name": "fleet1"}, [self._fleet("fleet1")])
+
+        assert started[0].call_args[1]["mutually_exclusive"] == [
+            ["rename", "member_url"]
+        ]

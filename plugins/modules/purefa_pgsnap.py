@@ -535,21 +535,41 @@ def create_pgsnapshot(module, array):
     )
 
 
+def _latest_suffix(module, array):
+    """Suffix of the newest snapshot of the protection group that is not destroyed"""
+    res = get_with_context(
+        array,
+        "get_protection_group_snapshots",
+        CONTEXT_API_VERSION,
+        module,
+        names=[module.params["name"]],
+    )
+    snapshots = [
+        snapshot
+        for snapshot in (list(res.items) if res.status_code == 200 else [])
+        if getattr(snapshot, "destroyed", False) is not True
+    ]
+    if not snapshots:
+        module.fail_json(
+            msg="Protection group {0} has no snapshot to restore".format(
+                module.params["name"]
+            )
+        )
+
+    def created(snapshot):
+        stamp = getattr(snapshot, "created", 0)
+        return stamp if isinstance(stamp, int) else 0
+
+    # A stable sort, so rows without a time keep the order the array gave
+    return sorted(snapshots, key=created)[-1].suffix
+
+
 def restore_pgsnapvolume(module, array):
     """Restore a Protection Group Snapshot Volume"""
     api_version = array.get_rest_version()
     changed = True
     if module.params["suffix"] == "latest":
-        latest_snapshot = list(
-            get_with_context(
-                array,
-                "get_protection_group_snapshots",
-                CONTEXT_API_VERSION,
-                module,
-                names=[module.params["name"]],
-            ).items
-        )[-1].suffix
-        module.params["suffix"] = latest_snapshot
+        module.params["suffix"] = _latest_suffix(module, array)
     if ":" in module.params["name"] and "::" not in module.params["name"]:
         if get_rpgsnapshot(module, array) is None:
             module.fail_json(
@@ -662,16 +682,7 @@ def restore_pgsnapshot_all(module, array):
 
     # Handle 'latest' suffix
     if module.params["suffix"] == "latest":
-        latest_snapshot = list(
-            get_with_context(
-                array,
-                "get_protection_group_snapshots",
-                CONTEXT_API_VERSION,
-                module,
-                names=[module.params["name"]],
-            ).items
-        )[-1].suffix
-        module.params["suffix"] = latest_snapshot
+        module.params["suffix"] = _latest_suffix(module, array)
 
     # Source is the pgroup snapshot: pgname.suffix
     source_snapshot = module.params["name"] + "." + module.params["suffix"]

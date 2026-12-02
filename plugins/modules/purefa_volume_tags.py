@@ -151,8 +151,11 @@ def get_endpoint(module, array):
     res = get_with_context(
         array, "get_volumes", CONTEXT_API_VERSION, module, names=[module.params["name"]]
     )
+    # A volume has no protocol_endpoint field at all before REST 2.33
     if res.status_code == 200 and getattr(
-        list(res.items)[0].protocol_endpoint, "container_version", None
+        getattr(list(res.items)[0], "protocol_endpoint", None),
+        "container_version",
+        None,
     ):
         return list(res.items)[0]
     return None
