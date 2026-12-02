@@ -328,12 +328,13 @@ class TestGenerateInterfacesDict:
         assert result["CT0.FC0"]["iqn"] is None
 
     def test_generate_interfaces_dict_no_wwn(self):
-        """Test interfaces dict skips ports without wwn"""
+        """A port with no Fibre Channel WWN (iSCSI, NVMe/TCP) is reported too"""
         mock_array = Mock()
 
-        # Port without wwn attribute should be skipped
-        mock_port = Mock(spec=["name"])  # No wwn attribute
+        mock_port = Mock(spec=["name", "iqn", "portal"])  # No wwn attribute
         mock_port.name = "ct0.eth0"
+        mock_port.iqn = "iqn.2010-06.com.purestorage:flasharray.1234"
+        mock_port.portal = "10.0.0.10:3260"
 
         mock_ports_response = Mock()
         mock_ports_response.items = [mock_port]
@@ -341,8 +342,12 @@ class TestGenerateInterfacesDict:
 
         result = generate_interfaces_dict(mock_array)
 
-        # Port without wwn should not be included
-        assert "ct0.eth0" not in result
+        assert result["ct0.eth0"] == {
+            "wwn": None,
+            "iqn": "iqn.2010-06.com.purestorage:flasharray.1234",
+            "nqn": None,
+            "portal": "10.0.0.10:3260",
+        }
 
 
 class TestGenerateCertsDict:
@@ -2396,145 +2401,151 @@ class TestGenerateRealmsDict:
         }
 
 
+def _config_array():
+    """A module and an array that answer every read generate_config_dict makes"""
+    mock_module = Mock()
+    mock_array = Mock()
+    mock_array.get_rest_version.return_value = "2.38"
+
+    # Mock array info
+    mock_array_info = Mock()
+    mock_array_info.console_lock_enabled = True
+    mock_array.get_arrays.return_value = Mock(items=[mock_array_info])
+
+    # Mock alert watchers
+    mock_watcher = Mock()
+    mock_watcher.name = "admin@example.com"
+    mock_watcher.enabled = True
+    mock_array.get_alert_watchers.return_value = Mock(items=[mock_watcher])
+
+    # Mock SNMP managers
+    mock_snmp_manager = Mock()
+    mock_snmp_manager.name = "snmp-manager-1"
+    mock_snmp_manager.host = "192.168.1.100"
+    mock_snmp_manager.version = "v3"
+    mock_snmp_manager.v3 = Mock(
+        user="snmpuser",
+        auth_password="***",
+        auth_protocol="SHA",
+        privacy_password="***",
+        privacy_protocol="AES",
+    )
+    mock_snmp_manager.v2c = Mock(community=None)
+    mock_snmp_manager.notification = "trap"
+    mock_array.get_snmp_managers.return_value = Mock(items=[mock_snmp_manager])
+
+    # Mock SNMP agent
+    mock_snmp_agent = Mock()
+    mock_snmp_agent.name = "snmp-agent"
+    mock_snmp_agent.version = "v3"
+    mock_snmp_agent.engine_id = "engine123"
+    mock_snmp_agent.v3 = Mock(
+        user="agent-user",
+        auth_password=None,
+        auth_protocol=None,
+        privacy_password=None,
+        privacy_protocol=None,
+    )
+    mock_snmp_agent.v2c = Mock(community=None)
+    mock_snmp_agent.notification = None
+    mock_array.get_snmp_agents.return_value = Mock(items=[mock_snmp_agent])
+
+    # Mock SMTP servers
+    mock_smtp = Mock()
+    mock_smtp.name = "smtp-server"
+    mock_smtp.password = ""
+    mock_smtp.user_name = ""
+    mock_smtp.encryption_mode = "starttls"
+    mock_smtp.relay_host = "smtp.example.com"
+    mock_smtp.sender_domain = "example.com"
+    mock_array.get_smtp_servers.return_value = Mock(items=[mock_smtp])
+
+    # Mock directory services
+    mock_ds = Mock()
+    mock_ds.name = "management"
+    mock_ds.base_dn = "dc=example,dc=com"
+    mock_ds.bind_user = "admin"
+    mock_ds.enabled = True
+    mock_ds.services = ["management"]
+    mock_ds.uris = ["ldap://ldap.example.com"]
+    mock_array.get_directory_services.return_value = Mock(items=[mock_ds])
+
+    # Mock directory service roles
+    mock_role = Mock()
+    mock_role.role = Mock(name="array_admin")
+    mock_role.group = "admins"
+    mock_role.group_base = "ou=groups"
+    mock_role.management_access_policies = [Mock(name="policy1")]
+    mock_array.get_directory_services_roles.return_value = Mock(items=[mock_role])
+
+    # Mock SMI-S
+    mock_smis = Mock()
+    mock_smis.slp_enabled = True
+    mock_smis.wbem_https_enabled = True
+    mock_array.get_smi_s.return_value = Mock(items=[mock_smis])
+
+    # Mock DNS
+    mock_dns = Mock()
+    mock_dns.services = ["management"]
+    mock_dns.nameservers = ["8.8.8.8"]
+    mock_dns.domain = "example.com"
+    mock_dns.source = Mock(name="ct0.eth0")
+    mock_dns.name = "management"
+    # A configuration created for a file server has no service at all
+    mock_dns_nosvc = Mock()
+    mock_dns_nosvc.name = "filesvr2-dns"
+    mock_dns_nosvc.services = []
+    mock_dns_nosvc.nameservers = ["10.0.0.53"]
+    mock_dns_nosvc.domain = "lab.example.com"
+    mock_dns_nosvc.source = Mock()
+    mock_dns_nosvc.source.name = "vir0"
+    mock_array.get_dns.return_value = Mock(items=[mock_dns, mock_dns_nosvc])
+
+    # Mock SAML2 (not available in older versions)
+    mock_array.get_sso_saml2_idps.return_value = Mock(items=[])
+
+    # Mock NTP
+    mock_ntp = Mock()
+    mock_ntp.ntp_servers = ["time.google.com"]
+    mock_ntp.source = Mock(name="ct0.eth0")
+    mock_array.get_arrays_ntp_test.return_value = Mock(status_code=400)
+    mock_array_info.ntp_symmetric_key = None
+    mock_array_info.time_zone = "UTC"
+    mock_array.get_arrays.return_value = Mock(items=[mock_array_info])
+
+    # Mock container default protections - must return iterable
+    mock_array.get_container_default_protections.return_value = Mock(items=[])
+
+    # Mock syslog servers
+    mock_array.get_syslog_servers.return_value = Mock(items=[])
+
+    # Mock support info
+    mock_support = Mock()
+    mock_support.phonehome_enabled = True
+    mock_support.proxy = ""
+    mock_array.get_support.return_value = Mock(items=[mock_support])
+
+    # Mock array info with idle/scsi timeout
+    mock_array_info.idle_timeout = 600000
+    mock_array_info.scsi_timeout = 30000
+
+    # Mock admin settings
+    mock_admin_settings = Mock()
+    mock_admin_settings.lockout_duration = 0
+    mock_admin_settings.max_login_attempts = 5
+    mock_admin_settings.min_password_length = 8
+    mock_admin_settings.single_sign_on_enabled = False
+    mock_array.get_admins_settings.return_value = Mock(items=[mock_admin_settings])
+    return mock_module, mock_array
+
+
 class TestGenerateConfigDict:
     """Test cases for generate_config_dict function"""
 
     @patch("plugins.modules.purefa_info.LooseVersion", side_effect=LooseVersion)
     def test_generate_config_dict_success(self, mock_lv):
         """Test generate_config_dict returns expected config info"""
-        mock_module = Mock()
-        mock_array = Mock()
-        mock_array.get_rest_version.return_value = "2.38"
-
-        # Mock array info
-        mock_array_info = Mock()
-        mock_array_info.console_lock_enabled = True
-        mock_array.get_arrays.return_value = Mock(items=[mock_array_info])
-
-        # Mock alert watchers
-        mock_watcher = Mock()
-        mock_watcher.name = "admin@example.com"
-        mock_watcher.enabled = True
-        mock_array.get_alert_watchers.return_value = Mock(items=[mock_watcher])
-
-        # Mock SNMP managers
-        mock_snmp_manager = Mock()
-        mock_snmp_manager.name = "snmp-manager-1"
-        mock_snmp_manager.host = "192.168.1.100"
-        mock_snmp_manager.version = "v3"
-        mock_snmp_manager.v3 = Mock(
-            user="snmpuser",
-            auth_password="***",
-            auth_protocol="SHA",
-            privacy_password="***",
-            privacy_protocol="AES",
-        )
-        mock_snmp_manager.v2c = Mock(community=None)
-        mock_snmp_manager.notification = "trap"
-        mock_array.get_snmp_managers.return_value = Mock(items=[mock_snmp_manager])
-
-        # Mock SNMP agent
-        mock_snmp_agent = Mock()
-        mock_snmp_agent.name = "snmp-agent"
-        mock_snmp_agent.version = "v3"
-        mock_snmp_agent.engine_id = "engine123"
-        mock_snmp_agent.v3 = Mock(
-            user="agent-user",
-            auth_password=None,
-            auth_protocol=None,
-            privacy_password=None,
-            privacy_protocol=None,
-        )
-        mock_snmp_agent.v2c = Mock(community=None)
-        mock_snmp_agent.notification = None
-        mock_array.get_snmp_agents.return_value = Mock(items=[mock_snmp_agent])
-
-        # Mock SMTP servers
-        mock_smtp = Mock()
-        mock_smtp.name = "smtp-server"
-        mock_smtp.password = ""
-        mock_smtp.user_name = ""
-        mock_smtp.encryption_mode = "starttls"
-        mock_smtp.relay_host = "smtp.example.com"
-        mock_smtp.sender_domain = "example.com"
-        mock_array.get_smtp_servers.return_value = Mock(items=[mock_smtp])
-
-        # Mock directory services
-        mock_ds = Mock()
-        mock_ds.name = "management"
-        mock_ds.base_dn = "dc=example,dc=com"
-        mock_ds.bind_user = "admin"
-        mock_ds.enabled = True
-        mock_ds.services = ["management"]
-        mock_ds.uris = ["ldap://ldap.example.com"]
-        mock_array.get_directory_services.return_value = Mock(items=[mock_ds])
-
-        # Mock directory service roles
-        mock_role = Mock()
-        mock_role.role = Mock(name="array_admin")
-        mock_role.group = "admins"
-        mock_role.group_base = "ou=groups"
-        mock_role.management_access_policies = [Mock(name="policy1")]
-        mock_array.get_directory_services_roles.return_value = Mock(items=[mock_role])
-
-        # Mock SMI-S
-        mock_smis = Mock()
-        mock_smis.slp_enabled = True
-        mock_smis.wbem_https_enabled = True
-        mock_array.get_smi_s.return_value = Mock(items=[mock_smis])
-
-        # Mock DNS
-        mock_dns = Mock()
-        mock_dns.services = ["management"]
-        mock_dns.nameservers = ["8.8.8.8"]
-        mock_dns.domain = "example.com"
-        mock_dns.source = Mock(name="ct0.eth0")
-        mock_dns.name = "management"
-        # A configuration created for a file server has no service at all
-        mock_dns_nosvc = Mock()
-        mock_dns_nosvc.name = "filesvr2-dns"
-        mock_dns_nosvc.services = []
-        mock_dns_nosvc.nameservers = ["10.0.0.53"]
-        mock_dns_nosvc.domain = "lab.example.com"
-        mock_dns_nosvc.source = Mock()
-        mock_dns_nosvc.source.name = "vir0"
-        mock_array.get_dns.return_value = Mock(items=[mock_dns, mock_dns_nosvc])
-
-        # Mock SAML2 (not available in older versions)
-        mock_array.get_sso_saml2_idps.return_value = Mock(items=[])
-
-        # Mock NTP
-        mock_ntp = Mock()
-        mock_ntp.ntp_servers = ["time.google.com"]
-        mock_ntp.source = Mock(name="ct0.eth0")
-        mock_array.get_arrays_ntp_test.return_value = Mock(status_code=400)
-        mock_array_info.ntp_symmetric_key = None
-        mock_array_info.time_zone = "UTC"
-        mock_array.get_arrays.return_value = Mock(items=[mock_array_info])
-
-        # Mock container default protections - must return iterable
-        mock_array.get_container_default_protections.return_value = Mock(items=[])
-
-        # Mock syslog servers
-        mock_array.get_syslog_servers.return_value = Mock(items=[])
-
-        # Mock support info
-        mock_support = Mock()
-        mock_support.phonehome_enabled = True
-        mock_support.proxy = ""
-        mock_array.get_support.return_value = Mock(items=[mock_support])
-
-        # Mock array info with idle/scsi timeout
-        mock_array_info.idle_timeout = 600000
-        mock_array_info.scsi_timeout = 30000
-
-        # Mock admin settings
-        mock_admin_settings = Mock()
-        mock_admin_settings.lockout_duration = 0
-        mock_admin_settings.max_login_attempts = 5
-        mock_admin_settings.min_password_length = 8
-        mock_admin_settings.single_sign_on_enabled = False
-        mock_array.get_admins_settings.return_value = Mock(items=[mock_admin_settings])
+        mock_module, mock_array = _config_array()
 
         result = generate_config_dict(mock_module, mock_array)
 
@@ -4287,3 +4298,332 @@ class TestPolicyFieldsAdded:
 
         assert "access_based_enumeration_enabled" not in result["smb1"]
         assert result["smb1"]["rules"] == []
+
+
+def _unset(**fields):
+    """An SDK model with only these fields set
+
+    py-pure-client raises AttributeError when a field the array left out is
+    read; a plain Mock answers every attribute and hides that.
+    """
+    model = Mock(spec=list(fields))
+    for key, value in fields.items():
+        setattr(model, key, value)
+    return model
+
+
+def _pgroup_array(source_retention, target_retention, rest_version="2.54"):
+    """An array with one protection group that has the given retention"""
+    array = Mock()
+    array.get_rest_version.return_value = rest_version
+    pgroup = Mock()
+    pgroup.name = "pg1"
+    pgroup.source = None
+    pgroup.snapshot_schedule = Mock(frequency=3600, enabled=True, at=None)
+    pgroup.replication_schedule = Mock(
+        frequency=86400, enabled=False, at=None, blackout=Mock(start=None, end=None)
+    )
+    pgroup.source_retention = source_retention
+    pgroup.target_retention = target_retention
+    array.get_protection_groups.return_value = Mock(items=[pgroup])
+    array.get_protection_group_snapshots_transfer.return_value = Mock(
+        status_code=200, items=[]
+    )
+    array.get_protection_groups_volumes.return_value = Mock(items=[])
+    array.get_protection_groups_hosts.return_value = Mock(items=[])
+    array.get_protection_groups_host_groups.return_value = Mock(items=[])
+    array.get_protection_groups_targets.return_value = Mock(items=[])
+    array.get_protection_groups_tags.return_value = Mock(items=[])
+    return array
+
+
+class TestUnsetFieldsDoNotCrash:
+    """Fields the array leaves out, each seen to end a gather in a traceback"""
+
+    DAILY = dict(per_day=1, days=7, all_for_sec=86400)
+
+    def test_pgroup_with_a_retention_period_other_than_a_day(self):
+        """The array returns no per_day for such a group"""
+        source = _unset(
+            days=7, all_for_sec=86400, per_period=4, period_length_ms=3600000
+        )
+        array = _pgroup_array(source, _unset(**self.DAILY))
+
+        result = generate_pgroups_dict(array)["pg1"]
+
+        assert result["per_day"] is None
+        assert result["per_period"] == 4
+        assert result["period_length_ms"] == 3600000
+        assert result["days"] == 7
+        assert result["target_per_day"] == 1
+        assert result["target_days"] == 7
+        assert result["target_all_for"] == 86400
+
+    def test_pgroup_that_keeps_snapshots_forever(self):
+        """days -1 is returned as no days at all"""
+        target = _unset(per_day=1, all_for_sec=86400)
+        array = _pgroup_array(_unset(**self.DAILY), target)
+
+        result = generate_pgroups_dict(array)["pg1"]
+
+        assert result["days"] == 7
+        assert result["target_days"] == -1
+
+    def test_destroyed_pgroup_with_unset_retention(self):
+        array = _pgroup_array(_unset(all_for_sec=86400), _unset(**self.DAILY))
+
+        result = generate_del_pgroups_dict(array)["pg1"]
+
+        assert result["per_day"] is None
+        assert result["days"] == -1
+
+    def test_days_stay_unset_before_keep_forever_existed(self):
+        from plugins.modules.purefa_info import _retention
+
+        assert _retention(_unset(per_day=1, all_for_sec=1), "2.46")["days"] is None
+        assert _retention(None, "2.54") == {
+            "per_day": None,
+            "days": -1,
+            "all_for": None,
+            "per_period": None,
+            "period_length_ms": None,
+        }
+
+    def _pod_array(self, pod_arrays, rest_version="2.35"):
+        array = Mock()
+        array.get_rest_version.return_value = rest_version
+        pod = Mock()
+        pod.name = "pod1"
+        pod.failover_preferences = []
+        pod.arrays = pod_arrays
+        pod.source = None
+        array.get_pods.return_value = Mock(items=[pod])
+        array.get_pods_tags.return_value = Mock(items=[])
+        return array
+
+    def test_pod_array_without_member_before_rest_2_36(self):
+        """PodArrayStatus has no member below REST 2.36"""
+        pod_array = _unset(id="id-1", name="array1", pre_elected=False, status="online")
+
+        live = generate_pods_dict(self._pod_array([pod_array]), performance=False)
+        gone = generate_del_pods_dict(self._pod_array([pod_array]))
+
+        for result in (live, gone):
+            assert result["pod1"]["arrays"][0]["name"] == "array1"
+            assert result["pod1"]["arrays"][0]["type"] == "arrays"
+
+    def test_pod_array_member_is_used_when_present(self):
+        member = _unset(name="array1", resource_type="remote-arrays")
+        pod_array = _unset(id="id-1", name="ignored", member=member, status="online")
+
+        result = generate_pods_dict(
+            self._pod_array([pod_array], "2.54"), performance=False
+        )
+
+        assert result["pod1"]["arrays"][0]["name"] == "array1"
+        assert result["pod1"]["arrays"][0]["type"] == "remote-arrays"
+        assert result["pod1"]["arrays"][0]["pre_elected"] is False
+
+    def test_each_pod_array_reports_its_own_mediator_status(self):
+        """Both entries used to carry the first array's status"""
+        first = _unset(id="1", name="a", status="online", mediator_status="online")
+        second = _unset(
+            id="2", name="b", status="online", mediator_status="unreachable"
+        )
+
+        result = generate_pods_dict(
+            self._pod_array([first, second], "2.54"), performance=False
+        )
+
+        assert [entry["mediator_status"] for entry in result["pod1"]["arrays"]] == [
+            "online",
+            "unreachable",
+        ]
+
+    def test_app_node_is_named_by_its_app(self):
+        """AppNode has no name; a second node does not replace the first"""
+        array = Mock()
+        app = _unset(name="offload", enabled=True, version="1.0")
+        array.get_apps.return_value = Mock(items=[app])
+        array.get_apps_nodes.return_value = Mock(
+            items=[
+                _unset(app=_unset(name="offload"), index=0, vnc=["10.0.0.1:5900"]),
+                _unset(app=_unset(name="offload"), index=1),
+                _unset(app=_unset(name="not-listed"), index=0),
+            ]
+        )
+
+        result = generate_apps_dict(array)
+
+        assert list(result) == ["offload"]
+        assert result["offload"]["index"] == 0
+        assert result["offload"]["vnc"] == ["10.0.0.1:5900"]
+
+    def test_capacity_before_rest_2_9_has_no_replication_field(self):
+        array = Mock()
+        array.get_rest_version.return_value = "2.8"
+        array.get_arrays.return_value = Mock(items=[Mock(capacity=1000)])
+        space = _unset(
+            data_reduction=2.0,
+            shared=1,
+            snapshots=2,
+            system=3,
+            thin_provisioning=0.5,
+            total_physical=400,
+            total_provisioned=5000,
+            total_reduction=4.0,
+            unique=5,
+        )
+        array.get_arrays_space.return_value = Mock(
+            items=[_unset(space=space, parity=1.0)]
+        )
+
+        result = generate_capacity_dict(array)
+
+        assert result["free_space"] == 600
+        assert result["provisioned_space"] == 5000
+        assert result["replication"] == 0
+        assert result["capacity_installed"] is None
+
+    def test_alert_without_a_created_time(self):
+        """The fallback set updated instead of created: UnboundLocalError"""
+        array = Mock()
+        array.get_alerts.return_value = Mock(
+            items=[_unset(name="alert1", updated=1700000000000, state="open")]
+        )
+
+        result = generate_alerts_dict(array)["alert1"]
+
+        assert result["created"] == ""
+        assert result["updated"] != ""
+        assert result["state"] == "open"
+        assert result["severity"] is None
+
+    def test_topology_group_without_context_or_parent(self):
+        array = Mock()
+        array.get_topology_groups.return_value = Mock(
+            status_code=200, items=[_unset(name="tg1", id="id-1")]
+        )
+        array.get_topology_groups_members.return_value = Mock(status_code=200, items=[])
+
+        result = generate_tgroups_dict(array)
+
+        assert result["tg1"]["context"] is None
+        assert result["tg1"]["parent_topology_group"] is None
+
+    def test_refused_topology_group_read_is_no_groups(self):
+        array = Mock()
+        array.get_topology_groups.return_value = Mock(status_code=403, spec=[])
+
+        assert generate_tgroups_dict(array) == {}
+
+    def test_tag_of_an_object_that_was_not_listed(self):
+        """Created, renamed or destroyed between the listing and the tag read"""
+        from plugins.modules.purefa_info import _add_tag
+
+        info = {"vol1": {"tags": []}}
+        _add_tag(info, Mock(resource=Mock(name="x"), key="k", value="v"))
+        known = Mock(key="k", value="v", copyable=True, namespace="default")
+        known.resource.name = "vol1"
+        _add_tag(info, known)
+
+        assert info == {
+            "vol1": {
+                "tags": [
+                    {"key": "k", "value": "v", "copyable": True, "namespace": "default"}
+                ]
+            }
+        }
+
+    def test_realm_tags_are_not_read_before_rest_2_41(self):
+        """The getter does not exist at REST 2.39 and 2.40"""
+        for rest_version, called in (("2.40", False), ("2.41", True)):
+            array = Mock()
+            array.get_rest_version.return_value = rest_version
+            array.get_realms.return_value = Mock(items=[])
+            array.get_realms_tags.return_value = Mock(items=[])
+
+            assert generate_realms_dict(array, performance=False) == {}
+            assert array.get_realms_tags.called is called
+
+    def test_directory_quotas_are_not_read_before_rest_2_7(self):
+        from plugins.modules.purefa_info import add_directory_quotas
+
+        array = Mock()
+
+        add_directory_quotas(array, {}, "2.6")
+
+        array.get_directory_quotas.assert_not_called()
+
+    def test_missing_transfer_time_is_none(self):
+        from plugins.modules.purefa_info import _utc_time
+
+        assert _utc_time(None) is None
+        assert _utc_time(0) == "1970-01-01 00:00:00 UTC"
+
+
+class TestConfigRoleMappings:
+    """config.directory_service_roles, which crashed on a custom policy"""
+
+    @patch("plugins.modules.purefa_info.LooseVersion", side_effect=LooseVersion)
+    def test_mapping_bound_to_a_custom_policy_has_no_role(self, mock_lv):
+        module, array = _config_array()
+        array.get_directory_services_roles.return_value = Mock(
+            items=[
+                _unset(
+                    name="realm-admins",
+                    group="realm-admins",
+                    group_base="ou=groups",
+                    role=_unset(),
+                    management_access_policies=[_unset(name="realm-policy")],
+                )
+            ]
+        )
+
+        result = generate_config_dict(module, array)
+
+        assert result["directory_service_roles"] == {
+            "realm-admins": {
+                "group": "realm-admins",
+                "group_base": "ou=groups",
+                "role": None,
+                "management_access_policies": ["realm-policy"],
+            }
+        }
+
+    @patch("plugins.modules.purefa_info.LooseVersion", side_effect=LooseVersion)
+    def test_mapping_before_rest_2_30_is_keyed_by_its_role(self, mock_lv):
+        module, array = _config_array()
+        array.get_directory_services_roles.return_value = Mock(
+            items=[_unset(group="admins", role=_unset(name="array_admin"))]
+        )
+
+        result = generate_config_dict(module, array)
+
+        assert result["directory_service_roles"] == {
+            "array_admin": {
+                "group": "admins",
+                "group_base": None,
+                "role": "array_admin",
+                "management_access_policies": [],
+            }
+        }
+
+    @patch("plugins.modules.purefa_info.LooseVersion", side_effect=LooseVersion)
+    def test_dns_before_rest_2_15_has_no_name_or_service(self, mock_lv):
+        module, array = _config_array()
+        array.get_dns.return_value = Mock(
+            items=[_unset(domain="example.com", nameservers=["8.8.8.8"])]
+        )
+
+        result = generate_config_dict(module, array)
+
+        assert result["dns"] == {
+            "management": {
+                "name": None,
+                "services": [],
+                "nameservers": ["8.8.8.8"],
+                "domain": "example.com",
+                "source": None,
+            }
+        }

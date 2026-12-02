@@ -130,6 +130,8 @@ CONTEXT_API_VERSION = "2.38"
 WORKLOAD_API_VERSION = "2.40"
 QUOTA_API_VERSION = "2.42"
 TAGS_API_VERSION = "2.39"
+REALM_TAGS_API_VERSION = "2.41"
+RETENTION_PERIOD_API_VERSION = "2.47"
 TGROUP_API_VERSION = "2.54"
 # QoS realms arrived one version after the QoS policy endpoint itself
 POLICY_REALMS_API_VERSION = "2.55"
@@ -172,6 +174,61 @@ def _items(res):
     if isinstance(status, int) and status != 200:
         return []
     return list(getattr(res, "items", None) or [])
+
+
+def _retention(retention, api_version):
+    """The retention settings of a protection group, source or target side.
+
+    The array leaves ``per_day`` unset for a group whose retention period is
+    not one day, and ``days`` unset for a group that keeps its snapshots
+    forever (set as ``days: -1``, reported here the same way). The SDK raises
+    AttributeError when an unset field is read.
+    """
+    days = getattr(retention, "days", None)
+    if days is None and LooseVersion(RETENTION_PERIOD_API_VERSION) <= LooseVersion(
+        api_version
+    ):
+        days = -1
+    return {
+        "per_day": getattr(retention, "per_day", None),
+        "days": days,
+        "all_for": getattr(retention, "all_for_sec", None),
+        "per_period": getattr(retention, "per_period", None),
+        "period_length_ms": getattr(retention, "period_length_ms", None),
+    }
+
+
+def _add_tag(info, tag):
+    """Attach a tag to the object it belongs to, if that object was listed.
+
+    The tags are read after the objects, so a tagged object created, renamed
+    or destroyed in between has no entry to attach to.
+    """
+    entry = info.get(tag.resource.name)
+    if entry is not None:
+        entry["tags"].append(
+            {
+                "key": tag.key,
+                "value": tag.value,
+                "copyable": tag.copyable,
+                "namespace": tag.namespace,
+            }
+        )
+
+
+def _pgroup_retention(pgroup, api_version):
+    """Source and target retention of a protection group, as result keys"""
+    keys = _retention(getattr(pgroup, "source_retention", None), api_version)
+    target = _retention(getattr(pgroup, "target_retention", None), api_version)
+    keys.update(("target_" + key, value) for key, value in target.items())
+    return keys
+
+
+def _utc_time(milliseconds):
+    """A millisecond timestamp as text, None when the array reported none"""
+    if milliseconds is None:
+        return None
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(milliseconds / 1000)) + " UTC"
 
 
 def _priority_adjustment(obj):
@@ -518,30 +575,6 @@ def generate_config_dict(module, array):
         "relay_host": getattr(smtp_info, "relay_host", ""),
         "sender_domain": getattr(smtp_info, "sender_domain", ""),
     }
-    config_info["directory_service"] = {}
-    services = list(array.get_directory_services().items)
-    for service in services:
-        service_type = service.name
-        config_info["directory_service"][service_type] = {
-            "base_dn": getattr(service, "base_dn", "None"),
-            "bind_user": getattr(service, "bind_user", "None"),
-            "enabled": service.enabled,
-            "services": service.services,
-            "uris": service.uris,
-        }
-    config_info["directory_service_roles"] = {}
-    roles = list(array.get_directory_services_roles().items)
-    for role in roles:
-        role_name = role.role.name
-        config_info["directory_service_roles"][role_name] = {
-            "group": getattr(role, "group", None),
-            "group_base": getattr(role, "group_base", None),
-            "management_access_policies": None,
-        }
-        if LooseVersion(DSROLE_POLICY_API_VERSION) <= LooseVersion(api_version):
-            config_info["directory_service_roles"][role_name][
-                "management_access_policies"
-            ] = getattr(role.management_access_policies[0], "name", None)
     smi_s = list(array.get_smi_s().items)[0]
     config_info["smi-s"] = {
         "slp_enabled": smi_s.slp_enabled,
@@ -558,14 +591,16 @@ def generate_config_dict(module, array):
     for config in dns_configs:
         # Keyed by service for the configurations that have one, and by name
         # for the ones created for file servers, which have no service
+        # and neither before REST 2.15, where there is one configuration
         services = list(getattr(config, "services", None) or [])
-        key = services[0] if services else config.name
+        name = getattr(config, "name", None)
+        key = services[0] if services else name or "management"
         config_info["dns"][key] = {
-            "name": config.name,
+            "name": name,
             "services": services,
-            "nameservers": config.nameservers,
-            "domain": config.domain,
-            "source": getattr(config.source, "name", None),
+            "nameservers": getattr(config, "nameservers", None),
+            "domain": getattr(config, "domain", None),
+            "source": getattr(getattr(config, "source", None), "name", None),
         }
     if LooseVersion(SAML2_VERSION) <= LooseVersion(api_version):
         config_info["saml2sso"] = _saml2sso_dict(list(array.get_sso_saml2_idps().items))
@@ -613,19 +648,29 @@ def generate_config_dict(module, array):
         config_info["directory_service"][dss.name] = {
             "base_dn": getattr(dss, "base_dn", None),
             "bind_user": getattr(dss, "bind_user", None),
-            "check_peer": dss.check_peer,
-            "enabled": dss.enabled,
+            "check_peer": getattr(dss, "check_peer", None),
+            "enabled": getattr(dss, "enabled", None),
             "services": getattr(dss, "services", None),
             "uri": getattr(dss, "uris", None),
         }
     config_info["directory_service_roles"] = {}
     roles = list(array.get_directory_services_roles().items)
     for role in roles:
-        role_name = getattr(role, "name", None)
+        # A mapping has a name from REST 2.30; before that it is known by the
+        # built-in role it grants. A mapping bound to a custom management
+        # access policy has no role at all.
+        builtin_role = getattr(getattr(role, "role", None), "name", None)
+        role_name = getattr(role, "name", None) or builtin_role
         if role_name:
             config_info["directory_service_roles"][role_name] = {
                 "group": getattr(role, "group", None),
                 "group_base": getattr(role, "group_base", None),
+                "role": builtin_role,
+                "management_access_policies": [
+                    policy.name
+                    for policy in getattr(role, "management_access_policies", None)
+                    or []
+                ],
             }
     config_info["ntp"] = array_info.ntp_servers
     syslog_info = list(array.get_syslog_servers().items)
@@ -733,12 +778,12 @@ def generate_filesystems_dict(array, performance):
                     files_info[fs_name]["directories"][d_name]["limited_by"] = getattr(
                         directory.limited_by.member, "name", None
                     )
-            policies = list(
+            policies = _items(
                 array.get_directories_policies(
                     member_names=[
                         files_info[fs_name]["directories"][d_name]["full_name"]
                     ]
-                ).items
+                )
             )
             for policy in policies:
                 files_info[fs_name]["directories"][d_name]["policies"].append(
@@ -754,11 +799,12 @@ def generate_filesystems_dict(array, performance):
                 performance
                 and not files_info[fs_name]["directories"][d_name]["destroyed"]
             ):
-                perf_stats = list(
+                perf_rows = _items(
                     array.get_directories_performance(
                         names=[files_info[fs_name]["directories"][d_name]["full_name"]]
-                    ).items
-                )[0]
+                    )
+                )
+                perf_stats = perf_rows[0] if perf_rows else None
                 files_info[fs_name]["directories"][d_name]["performance"] = {
                     "bytes_per_op": getattr(perf_stats, "bytes_per_op", None),
                     "bytes_per_read": getattr(perf_stats, "bytes_per_read", None),
@@ -1711,16 +1757,19 @@ def generate_capacity_dict(array):
         if LooseVersion(SUBS_API_VERSION) <= LooseVersion(array.get_rest_version()):
             capacity_info["total_used"] = getattr(capacity.space, "total_used", None)
     else:
-        capacity_info["provisioned_space"] = capacity.space["total_provisioned"]
-        capacity_info["free_space"] = total_capacity - capacity.space["total_physical"]
-        capacity_info["data_reduction"] = capacity.space["data_reduction"]
-        capacity_info["system_space"] = capacity.space["system"]
-        capacity_info["volume_space"] = capacity.space["unique"]
-        capacity_info["shared_space"] = capacity.space["shared"]
-        capacity_info["snapshot_space"] = capacity.space["snapshots"]
-        capacity_info["thin_provisioning"] = capacity.space["thin_provisioning"]
-        capacity_info["total_reduction"] = capacity.space["total_reduction"]
-        capacity_info["replication"] = capacity.space["replication"]
+        space = capacity.space
+        capacity_info["provisioned_space"] = getattr(space, "total_provisioned", 0)
+        capacity_info["free_space"] = total_capacity - getattr(
+            space, "total_physical", 0
+        )
+        capacity_info["data_reduction"] = getattr(space, "data_reduction", 0)
+        capacity_info["system_space"] = getattr(space, "system", 0)
+        capacity_info["volume_space"] = getattr(space, "unique", 0)
+        capacity_info["shared_space"] = getattr(space, "shared", 0)
+        capacity_info["snapshot_space"] = getattr(space, "snapshots", 0)
+        capacity_info["thin_provisioning"] = getattr(space, "thin_provisioning", 0)
+        capacity_info["total_reduction"] = getattr(space, "total_reduction", 0)
+        capacity_info["replication"] = getattr(space, "replication", 0)
     if LooseVersion(NFS_SECURITY_VERSION) <= LooseVersion(
         array.get_rest_version()
     ) and _is_cbs(array):
@@ -1784,23 +1833,24 @@ def generate_snap_dict(array):
                 # Drop only the offload prefix so a pod or realm volume
                 # snapshot keeps its "::" separators in the key
                 remote_snap_name = remote_snap.name.split(":", 1)[1]
-                remote_transfer = list(
+                transfers = _items(
                     array.get_remote_volume_snapshots_transfer(
                         on=offload_name, names=[remote_snap.name]
-                    ).items
-                )[0]
+                    )
+                )
+                remote_transfer = transfers[0] if transfers else None
                 remote_dict = {
                     "source": remote_snap.source.name,
                     "suffix": remote_snap.suffix,
                     "size": remote_snap.provisioned,
-                    "data_transferred": remote_transfer.data_transferred,
-                    "completed": time.strftime(
-                        "%Y-%m-%d %H:%M:%S",
-                        time.gmtime(remote_transfer.completed / 1000),
-                    )
-                    + " UTC",
-                    "physical_bytes_written": remote_transfer.physical_bytes_written,
-                    "progress": remote_transfer.progress,
+                    "data_transferred": getattr(
+                        remote_transfer, "data_transferred", None
+                    ),
+                    "completed": _utc_time(getattr(remote_transfer, "completed", None)),
+                    "physical_bytes_written": getattr(
+                        remote_transfer, "physical_bytes_written", None
+                    ),
+                    "progress": getattr(remote_transfer, "progress", None),
                     "created": time.strftime(
                         "%Y-%m-%d %H:%M:%S",
                         time.gmtime(remote_snap.created / 1000),
@@ -1817,14 +1867,7 @@ def generate_snap_dict(array):
             array.get_volume_snapshots_tags(resource_destroyed=False).items
         )
         for snap_tag in snaps_tags:
-            snap_info[snap_tag.resource.name]["tags"].append(
-                {
-                    "key": snap_tag.key,
-                    "value": snap_tag.value,
-                    "copyable": snap_tag.copyable,
-                    "namespace": snap_tag.namespace,
-                }
-            )
+            _add_tag(snap_info, snap_tag)
     return snap_info
 
 
@@ -1870,23 +1913,24 @@ def generate_del_snap_dict(array):
             )
             for remote_snap in remote_snaps:
                 remote_snap_name = remote_snap.name.split(":", 1)[1]
-                remote_transfer = list(
+                transfers = _items(
                     array.get_remote_volume_snapshots_transfer(
                         on=offload_name, names=[remote_snap.name]
-                    ).items
-                )[0]
+                    )
+                )
+                remote_transfer = transfers[0] if transfers else None
                 remote_dict = {
                     "source": remote_snap.source.name,
                     "suffix": remote_snap.suffix,
                     "size": remote_snap.provisioned,
-                    "data_transferred": remote_transfer.data_transferred,
-                    "completed": time.strftime(
-                        "%Y-%m-%d %H:%M:%S",
-                        time.gmtime(remote_transfer.completed / 1000),
-                    )
-                    + " UTC",
-                    "physical_bytes_written": remote_transfer.physical_bytes_written,
-                    "progress": remote_transfer.progress,
+                    "data_transferred": getattr(
+                        remote_transfer, "data_transferred", None
+                    ),
+                    "completed": _utc_time(getattr(remote_transfer, "completed", None)),
+                    "physical_bytes_written": getattr(
+                        remote_transfer, "physical_bytes_written", None
+                    ),
+                    "progress": getattr(remote_transfer, "progress", None),
                     "created": time.strftime(
                         "%Y-%m-%d %H:%M:%S",
                         time.gmtime(remote_snap.created / 1000),
@@ -1903,14 +1947,7 @@ def generate_del_snap_dict(array):
             array.get_volume_snapshots_tags(resource_destroyed=True).items
         )
         for snap_tag in snaps_tags:
-            snap_info[snap_tag.resource.name]["tags"].append(
-                {
-                    "key": snap_tag.key,
-                    "value": snap_tag.value,
-                    "copyable": snap_tag.copyable,
-                    "namespace": snap_tag.namespace,
-                }
-            )
+            _add_tag(snap_info, snap_tag)
     return snap_info
 
 
@@ -1982,14 +2019,7 @@ def generate_del_vol_dict(array):
     if LooseVersion(TAGS_API_VERSION) <= LooseVersion(array.get_rest_version()):
         volume_tags = list(array.get_volumes_tags(resource_destroyed=True).items)
         for volume_tag in volume_tags:
-            volume_info[volume_tag.resource.name]["tags"].append(
-                {
-                    "key": volume_tag.key,
-                    "value": volume_tag.value,
-                    "copyable": volume_tag.copyable,
-                    "namespace": volume_tag.namespace,
-                }
-            )
+            _add_tag(volume_info, volume_tag)
     return volume_info
 
 
@@ -2081,14 +2111,7 @@ def generate_vol_dict(array, performance):
     if LooseVersion(TAGS_API_VERSION) <= LooseVersion(array.get_rest_version()):
         volume_tags = list(array.get_volumes_tags(resource_destroyed=False).items)
         for volume_tag in volume_tags:
-            volume_info[volume_tag.resource.name]["tags"].append(
-                {
-                    "key": volume_tag.key,
-                    "value": volume_tag.value,
-                    "copyable": volume_tag.copyable,
-                    "namespace": volume_tag.namespace,
-                }
-            )
+            _add_tag(volume_info, volume_tag)
     if performance:
         vols_performance = list(array.get_volumes_performance(destroyed=False).items)
         for perf in vols_performance:
@@ -2249,17 +2272,10 @@ def generate_host_dict(array, performance):
     if LooseVersion(TAGS_API_VERSION) <= LooseVersion(array.get_rest_version()):
         host_tags = list(array.get_hosts_tags(resource_destroyed=False).items)
         for tag in host_tags:
-            host_info[tag.resource.name]["tags"].append(
-                {
-                    "key": tag.key,
-                    "value": tag.value,
-                    "copyable": tag.copyable,
-                    "namespace": tag.namespace,
-                }
-            )
+            _add_tag(host_info, tag)
     if performance:
         for perf in hosts_performance:
-            if ":" not in perf.name:
+            if perf.name in host_info:
                 host_info[perf.name]["performance"] = {
                     "bytes_per_mirrored_write": getattr(
                         perf, "bytes_per_mirrored_write", None
@@ -2398,12 +2414,7 @@ def generate_del_pgroups_dict(array):
                 "start": getattr(pgroup.replication_schedule.blackout, "start", None),
                 "end": getattr(pgroup.replication_schedule.blackout, "end", None),
             },
-            "per_day": pgroup.source_retention.per_day,
-            "target_per_day": pgroup.target_retention.per_day,
-            "target_days": pgroup.target_retention.days,
-            "days": pgroup.source_retention.days,
-            "all_for": pgroup.source_retention.all_for_sec,
-            "target_all_for": pgroup.target_retention.all_for_sec,
+            **_pgroup_retention(pgroup, api_version),
             "snaps": {},
             "snapshots": getattr(pgroup.space, "snapshots", None),
             "shared": getattr(pgroup.space, "shared", None),
@@ -2470,14 +2481,7 @@ def generate_del_pgroups_dict(array):
             array.get_protection_groups_tags(resource_destroyed=True).items
         )
         for tag in pgroup_tags:
-            pgroups_info[tag.resource.name]["tags"].append(
-                {
-                    "key": tag.key,
-                    "value": tag.value,
-                    "copyable": tag.copyable,
-                    "namespace": tag.namespace,
-                }
-            )
+            _add_tag(pgroups_info, tag)
     return pgroups_info
 
 
@@ -2504,12 +2508,7 @@ def generate_pgroups_dict(array):
                 "start": getattr(pgroup.replication_schedule.blackout, "start", None),
                 "end": getattr(pgroup.replication_schedule.blackout, "end", None),
             },
-            "per_day": pgroup.source_retention.per_day,
-            "target_per_day": pgroup.target_retention.per_day,
-            "target_days": pgroup.target_retention.days,
-            "days": pgroup.source_retention.days,
-            "all_for": pgroup.source_retention.all_for_sec,
-            "target_all_for": pgroup.target_retention.all_for_sec,
+            **_pgroup_retention(pgroup, api_version),
             "snaps": {},
             "snapshots": getattr(pgroup.space, "snapshots", None),
             "shared": getattr(pgroup.space, "shared", None),
@@ -2576,14 +2575,7 @@ def generate_pgroups_dict(array):
             array.get_protection_groups_tags(resource_destroyed=False).items
         )
         for tag in pgroup_tags:
-            pgroups_info[tag.resource.name]["tags"].append(
-                {
-                    "key": tag.key,
-                    "value": tag.value,
-                    "copyable": tag.copyable,
-                    "namespace": tag.namespace,
-                }
-            )
+            _add_tag(pgroups_info, tag)
     return pgroups_info
 
 
@@ -2659,8 +2651,12 @@ def generate_del_pods_dict(array):
                 )
             pods_info[name]["arrays"].append(
                 {
-                    "name": pod_array.member.name,
-                    "type": pod_array.member.resource_type,
+                    "name": getattr(getattr(pod_array, "member", None), "name", None)
+                    or pod_array.name,
+                    "type": getattr(
+                        getattr(pod_array, "member", None), "resource_type", None
+                    )
+                    or "arrays",
                     "pre_elected": getattr(pod_array, "pre_elected", False),
                     "frozen_at": frozen_datetime,
                     "progress": getattr(pod_array, "progress", None),
@@ -2670,14 +2666,7 @@ def generate_del_pods_dict(array):
     if LooseVersion(TAGS_API_VERSION) <= LooseVersion(array.get_rest_version()):
         pods_tags = list(array.get_pods_tags(resource_destroyed=True).items)
         for tag in pods_tags:
-            pods_info[tag.resource.name]["tags"].append(
-                {
-                    "key": tag.key,
-                    "value": tag.value,
-                    "copyable": tag.copyable,
-                    "namespace": tag.namespace,
-                }
-            )
+            _add_tag(pods_info, tag)
     return pods_info
 
 
@@ -2728,26 +2717,23 @@ def generate_pods_dict(array, performance):
             pods_info[name]["arrays"].append(
                 {
                     "array_id": pod_array.id,
-                    "name": pod_array.member.name,
-                    "type": pod_array.member.resource_type,
-                    "pre_elected": pod_array.pre_elected,
+                    "name": getattr(getattr(pod_array, "member", None), "name", None)
+                    or pod_array.name,
+                    "type": getattr(
+                        getattr(pod_array, "member", None), "resource_type", None
+                    )
+                    or "arrays",
+                    "pre_elected": getattr(pod_array, "pre_elected", False),
                     "frozen_at": frozen_datetime,
                     "progress": getattr(pod_array, "progress", None),
-                    "mediator_status": getattr(pod.arrays[0], "mediator_status", None),
+                    "mediator_status": getattr(pod_array, "mediator_status", None),
                     "status": getattr(pod_array, "status", None),
                 }
             )
     if LooseVersion(TAGS_API_VERSION) <= LooseVersion(array.get_rest_version()):
         pods_tags = list(array.get_pods_tags(resource_destroyed=False).items)
         for tag in pods_tags:
-            pods_info[tag.resource.name]["tags"].append(
-                {
-                    "key": tag.key,
-                    "value": tag.value,
-                    "copyable": tag.copyable,
-                    "namespace": tag.namespace,
-                }
-            )
+            _add_tag(pods_info, tag)
     if performance:
         pods_performance = list(array.get_pods_performance().items)
         for perf in pods_performance:
@@ -2861,9 +2847,12 @@ def generate_apps_dict(array):
         }
     app_nodes = list(array.get_apps_nodes().items)
     for app_node in app_nodes:
-        appname = app_node.name
-        apps_info[appname]["index"] = app_node.index
-        apps_info[appname]["vnc"] = getattr(app_node, "vnc", None)
+        # A node is named by the app it belongs to; the first node of an
+        # app supplies index and vnc
+        appname = getattr(getattr(app_node, "app", None), "name", None)
+        if appname in apps_info and "index" not in apps_info[appname]:
+            apps_info[appname]["index"] = getattr(app_node, "index", None)
+            apps_info[appname]["vnc"] = getattr(app_node, "vnc", None)
     return apps_info
 
 
@@ -2894,14 +2883,7 @@ def generate_vgroups_dict(array, performance):
     if LooseVersion(TAGS_API_VERSION) <= LooseVersion(array.get_rest_version()):
         vgroup_tags = list(array.get_volume_groups_tags(resource_destroyed=False).items)
         for tag in vgroup_tags:
-            vgroups_info[tag.resource.name]["tags"].append(
-                {
-                    "key": tag.key,
-                    "value": tag.value,
-                    "copyable": tag.copyable,
-                    "namespace": tag.namespace,
-                }
-            )
+            _add_tag(vgroups_info, tag)
     if performance:
         vgs_performance = list(array.get_volume_groups_performance().items)
         for perf in vgs_performance:
@@ -3002,14 +2984,7 @@ def generate_del_vgroups_dict(array):
     if LooseVersion(TAGS_API_VERSION) <= LooseVersion(array.get_rest_version()):
         vgroup_tags = list(array.get_volume_groups_tags(resource_destroyed=True).items)
         for tag in vgroup_tags:
-            vgroups_info[tag.resource.name]["tags"].append(
-                {
-                    "key": tag.key,
-                    "value": tag.value,
-                    "copyable": tag.copyable,
-                    "namespace": tag.namespace,
-                }
-            )
+            _add_tag(vgroups_info, tag)
     return vgroups_info
 
 
@@ -3106,7 +3081,7 @@ def generate_s3_offload_dict(array):
                 "auth_region": getattr(offload.s3, "auth_region", None),
                 "profile": getattr(offload.s3, "profile", None),
                 "access_key_id": getattr(offload.s3, "access_key_id", None),
-                "placement_strategy": offload.s3.placement_strategy,
+                "placement_strategy": getattr(offload.s3, "placement_strategy", None),
                 "snapshots": getattr(offload.space, "snapshots", None),
                 "shared": getattr(offload.space, "shared", None),
                 "data_reduction": getattr(offload.space, "data_reduction", None),
@@ -3210,14 +3185,7 @@ def generate_hgroups_dict(array, performance):
     if LooseVersion(TAGS_API_VERSION) <= LooseVersion(array.get_rest_version()):
         hgroup_tags = list(array.get_host_groups_tags(resource_destroyed=False).items)
         for tag in hgroup_tags:
-            hgroups_info[tag.resource.name]["tags"].append(
-                {
-                    "key": tag.key,
-                    "value": tag.value,
-                    "copyable": tag.copyable,
-                    "namespace": tag.namespace,
-                }
-            )
+            _add_tag(hgroups_info, tag)
     if performance:
         hgs_performance = list(array.get_host_groups_performance().items)
         for perf in hgs_performance:
@@ -3307,13 +3275,12 @@ def generate_interfaces_dict(array):
     ports = list(array.get_ports().items)
     for port in ports:
         int_name = port.name
-        if hasattr(port, "wwn"):
-            int_info[int_name] = {
-                "wwn": getattr(port, "wwn", None),
-                "iqn": getattr(port, "iqn", None),
-                "nqn": getattr(port, "nqn", None),
-                "portal": getattr(port, "portal", None),
-            }
+        int_info[int_name] = {
+            "wwn": getattr(port, "wwn", None),
+            "iqn": getattr(port, "iqn", None),
+            "nqn": getattr(port, "nqn", None),
+            "portal": getattr(port, "portal", None),
+        }
     return int_info
 
 
@@ -3366,19 +3333,19 @@ def generate_alerts_dict(array):
                 "%Y-%m-%d %H:%M:%S", time.localtime(created_time)
             )
         except AttributeError:
-            updated_datetime = ""
+            created_datetime = ""
         alerts_info[name] = {
-            "flagged": alert.flagged,
-            "category": alert.category,
-            "code": alert.code,
-            "issue": alert.issue,
-            "kb_url": alert.knowledge_base_url,
-            "summary": alert.summary,
-            "id": alert.id,
-            "state": alert.state,
-            "severity": alert.severity,
-            "component_name": alert.component_name,
-            "component_type": alert.component_type,
+            "flagged": getattr(alert, "flagged", None),
+            "category": getattr(alert, "category", None),
+            "code": getattr(alert, "code", None),
+            "issue": getattr(alert, "issue", None),
+            "kb_url": getattr(alert, "knowledge_base_url", None),
+            "summary": getattr(alert, "summary", None),
+            "id": getattr(alert, "id", None),
+            "state": getattr(alert, "state", None),
+            "severity": getattr(alert, "severity", None),
+            "component_name": getattr(alert, "component_name", None),
+            "component_type": getattr(alert, "component_type", None),
             "created": created_datetime,
             "closed": closed_datetime,
             "notified": notified_datetime,
@@ -3443,12 +3410,14 @@ def generate_fleet_dict(array):
 
 def generate_tgroups_dict(array):
     tgroups_info = {}
-    tgroups = list(array.get_topology_groups().items)
+    tgroups = _items(array.get_topology_groups())
     for tgroup in tgroups:
         tgroups_info[tgroup.name] = {
             "id": getattr(tgroup, "id", None),
-            "context": tgroup.context.name,
-            "parent_topology_group": tgroup.parent_topology_group.name,
+            "context": getattr(getattr(tgroup, "context", None), "name", None),
+            "parent_topology_group": getattr(
+                getattr(tgroup, "parent_topology_group", None), "name", None
+            ),
             "arrays": [],
             "tgroups": [],
         }
@@ -3456,7 +3425,7 @@ def generate_tgroups_dict(array):
     if not tgroups_info:
         return tgroups_info
 
-    members = list(array.get_topology_groups_members().items)
+    members = _items(array.get_topology_groups_members())
     for member in members:
         group_name = member.topology_group.name
         member_ref = member.member
@@ -3670,20 +3639,15 @@ def generate_realms_dict(array, performance):
             )
         if realms_info[name]["destroyed"]:
             realms_info[name]["time_remaining"] = realm.time_remaining
-    if LooseVersion(TAGS_API_VERSION) <= LooseVersion(array.get_rest_version()):
+    if LooseVersion(REALM_TAGS_API_VERSION) <= LooseVersion(array.get_rest_version()):
         realms_tags = list(array.get_realms_tags(resource_destroyed=False).items)
         for tag in realms_tags:
-            realms_info[tag.resource.name]["tags"].append(
-                {
-                    "key": tag.key,
-                    "value": tag.value,
-                    "copyable": tag.copyable,
-                    "namespace": tag.namespace,
-                }
-            )
+            _add_tag(realms_info, tag)
     if performance:
         r_perfs = list(array.get_realms_performance().items)
         for perf in r_perfs:
+            if perf.name not in realms_info:
+                continue
             realms_info[perf.name]["performance"] = {
                 "bytes_per_mirrored_write": getattr(
                     perf, "bytes_per_mirrored_write", None
@@ -3916,6 +3880,9 @@ def add_directory_quotas(array, files_info, api_version):
         if entry is None:
             return None
         return entry.setdefault(key, [])
+
+    if LooseVersion(DIR_QUOTA_API_VERSION) > LooseVersion(api_version):
+        return
 
     res = array.get_directory_quotas()
     if res.status_code == 200:
