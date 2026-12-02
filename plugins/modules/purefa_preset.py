@@ -779,7 +779,7 @@ from ansible_collections.everpure.flasharray.plugins.module_utils.api_helpers im
 # skip_verify_deployable, all of which every request may carry
 MIN_REQUIRED_API_VERSION = "2.51"
 TARGETS_API_VERSION = "2.54"
-MIN_SDK_VERSION = "1.88.0"
+MIN_SDK_VERSION = "1.95.0"
 
 WORKLOAD_TYPES = [
     "Clarity",

@@ -117,11 +117,12 @@ notes:
   - When the task sets none of the three, the environment is read in the order
     C(PUREFA_API), C(PUREFA_ID_TOKEN), C(PUREFA_PRIVATE_KEY_FILE).
 requirements:
-  - python >= 3.3
-  - purestorage >= 1.19
-  - py-pure-client >= 1.88.0
-  - netaddr
+  - python >= 3.9
+  - distro
+  - py-pure-client >= 1.95.0
+  - netaddr >= 1.2.0
   - requests
   - pycountry
+  - pytz
   - urllib3
 """

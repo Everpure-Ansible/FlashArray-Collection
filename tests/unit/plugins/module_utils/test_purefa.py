@@ -8,6 +8,7 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import os
+import re
 import sys
 from unittest.mock import Mock, patch, MagicMock
 
@@ -20,6 +21,8 @@ sys.modules["urllib3"] = MagicMock()
 sys.modules["distro"] = MagicMock()
 
 from plugins.module_utils.purefa import (
+    MIN_PYPURECLIENT_VERSION,
+    check_sdk_version,
     get_array,
     get_credentials,
     get_tls_arguments,
@@ -635,3 +638,65 @@ class TestLoginFailure:
         call_kwargs = mock_client_class.call_args[1]
         assert call_kwargs["id_token"] == "task-jwt"
         assert "api_token" not in call_kwargs
+
+
+@patch("plugins.module_utils.purefa.pypureclient")
+class TestSdkVersionCheck:
+    """An SDK below the floor is refused with a message that names both versions."""
+
+    @pytest.mark.parametrize("installed", ["1.88.0", "1.94.2", "1.9.0"])
+    def test_older_sdk_fails(self, mock_sdk, installed):
+        mock_sdk.__version__ = installed
+        module = _module()
+
+        with pytest.raises(SystemExit):
+            check_sdk_version(module)
+
+        message = _failure(module)
+        assert MIN_PYPURECLIENT_VERSION in message
+        assert installed in message
+
+    @pytest.mark.parametrize("installed", ["1.95.0", "1.99.0", "1.100.0", "2.0.0rc1"])
+    def test_supported_sdk_passes(self, mock_sdk, installed):
+        mock_sdk.__version__ = installed
+        module = _module()
+
+        check_sdk_version(module)
+
+        module.fail_json.assert_not_called()
+
+    def test_unreadable_version_is_not_a_failure(self, mock_sdk):
+        del mock_sdk.__version__
+        module = _module()
+
+        check_sdk_version(module)
+
+        module.fail_json.assert_not_called()
+
+    @patch("plugins.module_utils.purefa.flasharray.Client")
+    @patch("plugins.module_utils.purefa.HAS_PYPURECLIENT", True)
+    @patch("plugins.module_utils.purefa.environ")
+    def test_login_is_not_attempted_with_an_old_sdk(
+        self, mock_environ, mock_client_class, mock_sdk
+    ):
+        mock_environ.get.return_value = None
+        mock_sdk.__version__ = "1.94.0"
+        module = _module(api_token="task-token")
+
+        with pytest.raises(SystemExit):
+            get_array(module)
+
+        mock_client_class.assert_not_called()
+
+    def test_floor_matches_requirements(self, mock_sdk):
+        """The enforced floor is the one requirements.txt states."""
+        root = os.path.dirname(os.path.abspath(__file__))
+        for _level in range(4):
+            root = os.path.dirname(root)
+        path = os.path.join(root, "requirements.txt")
+        if not os.path.isfile(path):
+            pytest.skip("requirements.txt is not in this tree")
+        with open(path, encoding="utf-8") as handle:
+            stated = re.findall(r"py-pure-client\s*>=\s*([0-9.]+)", handle.read())
+
+        assert stated == [MIN_PYPURECLIENT_VERSION]
