@@ -4021,14 +4021,9 @@ class TestUpdatePasswordPolicyBugFixes:
         # Verify PolicyPassword was constructed with correct values
         mock_pwd.assert_called_once()
         call_kwargs = mock_pwd.call_args[1]
-        # lockout_duration should be 1200 * 1000 = 1200000 ms
-        assert call_kwargs["lockout_duration"] == 1200000
-        # Other params should retain current values (not None)
-        assert call_kwargs["enforce_dictionary_check"] is True
-        assert call_kwargs["enforce_username_check"] is True
-        assert call_kwargs["min_character_groups"] == 2
-        assert call_kwargs["min_characters_per_group"] == 1
-        assert call_kwargs["min_password_length"] == 12
+        # lockout_duration should be 1200 * 1000 = 1200000 ms, and only the
+        # setting that changes is sent
+        assert call_kwargs == {"lockout_duration": 1200000}
         mock_module.exit_json.assert_called_once_with(changed=True)
 
     @patch("plugins.modules.purefa_policy.check_response")
@@ -4084,10 +4079,8 @@ class TestUpdatePasswordPolicyBugFixes:
 
         mock_pwd.assert_called_once()
         call_kwargs = mock_pwd.call_args[1]
-        # enforce_dictionary_check should be False (changed)
-        assert call_kwargs["enforce_dictionary_check"] is False
-        # Other params should retain current values
-        assert call_kwargs["enforce_username_check"] is True
+        # enforce_dictionary_check should be False (changed), sent alone
+        assert call_kwargs == {"enforce_dictionary_check": False}
         mock_module.exit_json.assert_called_once_with(changed=True)
 
     @patch("plugins.modules.purefa_policy.check_response")
@@ -4143,10 +4136,8 @@ class TestUpdatePasswordPolicyBugFixes:
 
         mock_pwd.assert_called_once()
         call_kwargs = mock_pwd.call_args[1]
-        assert call_kwargs["min_password_length"] == 16
-        # Other params should retain current values
-        assert call_kwargs["enforce_dictionary_check"] is True
-        assert call_kwargs["min_character_groups"] == 2
+        # Only the setting that changes is sent
+        assert call_kwargs == {"min_password_length": 16}
         mock_module.exit_json.assert_called_once_with(changed=True)
 
     @patch("plugins.modules.purefa_policy.check_response")
@@ -5163,3 +5154,309 @@ class TestUnreadableQuotaLimitFailsBeforeAnyRequest:
 
         assert mock_parse_size.call_args[0][:2] == (module, "quota_limit")
         mock_get_array.assert_not_called()
+
+
+# wave 2 policy tests
+PASSWORD_PARAMS = {
+    "name": "management",
+    "policy": "password",
+    "enabled": True,
+    "enforce_dictionary_check": None,
+    "enforce_username_check": None,
+    "min_character_groups": None,
+    "min_characters_per_group": None,
+    "min_password_length": None,
+    "min_password_age": None,
+    "max_password_age": None,
+    "max_login_attempts": None,
+    "lockout_duration": None,
+    "password_history": None,
+    "directory": None,
+    "context": "",
+}
+
+
+def _password_policy(**fields):
+    """A password policy as the SDK returns it: unset fields raise"""
+    base = {
+        "enabled": True,
+        "enforce_dictionary_check": True,
+        "enforce_username_check": True,
+        "min_character_groups": 2,
+        "min_characters_per_group": 1,
+        "min_password_length": 12,
+    }
+    base.update(fields)
+    policy = Mock(spec=list(base))
+    for key, value in base.items():
+        setattr(policy, key, value)
+    return policy
+
+
+class TestPasswordPolicyFieldsTheArrayLeavesOut:
+    """The PATCH was built from all ten fields, with 0 for one not reported
+
+    A policy with no login limit has no max_login_attempts, and 0 is a
+    value the SDK model refuses, so any password task ended in a
+    validation error before a request was made.
+    """
+
+    def _update(self, current, **params):
+        module = Mock()
+        module.check_mode = False
+        module.params = dict(PASSWORD_PARAMS, **params)
+        module.fail_json.side_effect = SystemExit(1)
+        array = Mock()
+        array.get_rest_version.return_value = "2.54"
+        with patch("plugins.modules.purefa_policy.check_response"), patch(
+            "plugins.modules.purefa_policy.patch_with_context"
+        ) as mock_patch, patch(
+            "plugins.modules.purefa_policy.get_with_context",
+            return_value=Mock(status_code=200, items=[current]),
+        ), patch(
+            "plugins.modules.purefa_policy.LooseVersion", side_effect=LooseVersion
+        ), patch(
+            "plugins.modules.purefa_policy.PolicyPassword"
+        ) as mock_model:
+            update_policy(module, array, "2.54", False)
+        return module, mock_patch, mock_model
+
+    def test_only_the_changed_setting_is_sent(self):
+        module, mock_patch, mock_model = self._update(
+            _password_policy(), enforce_dictionary_check=False
+        )
+
+        mock_model.assert_called_once_with(enforce_dictionary_check=False)
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_lockout_zero_without_a_lockout_is_no_change(self):
+        module, mock_patch, mock_model = self._update(
+            _password_policy(), lockout_duration=0
+        )
+
+        mock_model.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_age_zero_switches_the_rule_off(self):
+        """0 was skipped by a truthiness test"""
+        module, mock_patch, mock_model = self._update(
+            _password_policy(max_password_age=7776000000, min_password_age=86400000),
+            max_password_age=0,
+            min_password_age=0,
+        )
+
+        mock_model.assert_called_once_with(min_password_age=0, max_password_age=0)
+
+    def test_age_zero_on_a_policy_without_one_is_no_change(self):
+        module, mock_patch, mock_model = self._update(
+            _password_policy(), max_password_age=0, min_password_age=0
+        )
+
+        mock_model.assert_not_called()
+
+
+class TestPolicyOptionValidation:
+    """Checked before the array is contacted"""
+
+    @staticmethod
+    def _module(**params):
+        module = Mock()
+        module.params = params
+        module.fail_json.side_effect = SystemExit(1)
+        return module
+
+    def test_password_numbers_the_sdk_refuses(self):
+        import pytest
+        from plugins.modules.purefa_policy import validate_password_options
+
+        for option, value in (
+            ("max_login_attempts", 0),
+            ("min_password_length", 0),
+            ("min_password_length", 101),
+            ("min_character_groups", 5),
+            ("min_characters_per_group", 0),
+            ("password_history", 65),
+        ):
+            module = self._module(**{option: value})
+            with pytest.raises(SystemExit):
+                validate_password_options(module)
+            assert module.fail_json.call_args[1]["msg"].startswith(option)
+
+    def test_password_numbers_the_sdk_accepts(self):
+        from plugins.modules.purefa_policy import validate_password_options
+
+        module = self._module(
+            max_login_attempts=1,
+            min_password_length=100,
+            min_character_groups=0,
+            min_characters_per_group=1,
+            password_history=0,
+        )
+
+        validate_password_options(module)
+
+        module.fail_json.assert_not_called()
+
+    def test_snap_at_forms(self):
+        from plugins.modules.purefa_policy import snap_at_hour
+
+        for given, expected in (
+            ("15", "3PM"),
+            ("0", "12AM"),
+            ("12", "12PM"),
+            ("23", "11PM"),
+            ("3am", "3AM"),
+            ("12PM", "12PM"),
+            ("08", "8AM"),
+        ):
+            assert snap_at_hour(self._module(snap_at=given)) == expected
+
+    def test_snap_at_that_is_not_an_hour(self):
+        """A value like 0800 was stored as 20:00, and 15 was a ValueError"""
+        import pytest
+        from plugins.modules.purefa_policy import snap_at_hour
+
+        for given in ("0800", "13PM", "24", "0AM", "noon"):
+            module = self._module(snap_at=given)
+            with pytest.raises(SystemExit):
+                snap_at_hour(module)
+            assert given in module.fail_json.call_args[1]["msg"]
+
+    def test_snapshot_rule_needs_its_interval_and_retention(self):
+        """It used to create an empty policy and crash on None < None"""
+        import pytest
+        from plugins.modules.purefa_policy import validate_snapshot_options
+
+        module = self._module(snap_client_name="daily")
+        with pytest.raises(SystemExit):
+            validate_snapshot_options(module)
+        assert "snap_every and snap_keep_for" in module.fail_json.call_args[1]["msg"]
+
+    def test_snapshot_rule_combinations(self):
+        import pytest
+        from plugins.modules.purefa_policy import validate_snapshot_options
+
+        module = self._module(snap_client_name="daily", snap_every=60, snap_keep_for=30)
+        with pytest.raises(SystemExit):
+            validate_snapshot_options(module)
+        assert "cannot be less than" in module.fail_json.call_args[1]["msg"]
+
+        module = self._module(
+            snap_client_name="daily", snap_every=60, snap_keep_for=120, snap_at="3"
+        )
+        with pytest.raises(SystemExit):
+            validate_snapshot_options(module)
+        assert "multiple of 1440" in module.fail_json.call_args[1]["msg"]
+
+    def test_snap_at_is_normalised_for_the_rule(self):
+        from plugins.modules.purefa_policy import validate_snapshot_options
+
+        module = self._module(
+            snap_client_name="daily", snap_every=1440, snap_keep_for=2880, snap_at="15"
+        )
+
+        validate_snapshot_options(module)
+
+        assert module.params["snap_at"] == "3PM"
+        module.fail_json.assert_not_called()
+
+    def test_rule_patch_needs_a_rest_version_that_has_it(self):
+        import pytest
+        from plugins.modules.purefa_policy import require_rule_patch
+
+        module = self._module()
+        old_client = Mock(spec=["get_policies_nfs_client_rules"])
+        with pytest.raises(SystemExit):
+            require_rule_patch(
+                module,
+                old_client,
+                "patch_policies_nfs_client_rules",
+                "an NFS client rule",
+                "6.10.4",
+            )
+        assert "6.10.4" in module.fail_json.call_args[1]["msg"]
+
+        module = self._module()
+        require_rule_patch(
+            module, Mock(), "patch_policies_nfs_client_rules", "a rule", "6.10.4"
+        )
+        module.fail_json.assert_not_called()
+
+
+class TestPolicyDispatch:
+    """What main() decides from the policy the array already has"""
+
+    def _run(self, params, status=200, policy_type="nfs", check_mode=True):
+        values = {
+            "state": "present",
+            "policy": "nfs",
+            "name": "policy1",
+            "enabled": True,
+            "context": "",
+        }
+        values.update(params)
+        module = MagicMock()
+        module.check_mode = check_mode
+        module.params.__getitem__.side_effect = values.get
+        module.params.get.side_effect = values.get
+        module.fail_json.side_effect = SystemExit(1)
+        module.exit_json.side_effect = SystemExit(0)
+        existing = Mock()
+        existing.policy_type = policy_type
+        array = Mock()
+        array.get_rest_version.return_value = "2.54"
+        array.get_policies.return_value = Mock(status_code=status, items=[existing])
+        names = ("create_policy", "update_policy", "delete_policy", "rename_policy")
+        patches = [
+            patch("plugins.modules.purefa_policy.AnsibleModule", return_value=module),
+            patch("plugins.modules.purefa_policy.get_array", return_value=array),
+            patch("plugins.modules.purefa_policy.HAS_PURESTORAGE", True),
+            patch(
+                "plugins.modules.purefa_policy.LooseVersion", side_effect=LooseVersion
+            ),
+        ] + [patch("plugins.modules.purefa_policy." + name) for name in names]
+        started = [item.start() for item in patches]
+        try:
+            main()
+        except SystemExit:
+            pass
+        finally:
+            for item in patches:
+                item.stop()
+        return module, dict(zip(names, started[4:]))
+
+    def test_policy_of_another_type_fails_once(self):
+        """nfs and quota used to crash on the answer of the typed read"""
+        for wanted in ("nfs", "quota", "smb"):
+            module, calls = self._run({"policy": wanted}, policy_type="snapshot")
+
+            message = module.fail_json.call_args[1]["msg"]
+            assert "is a snapshot policy, not a %s policy" % wanted in message
+            calls["update_policy"].assert_not_called()
+
+    def test_policy_of_the_same_type_is_updated(self):
+        module, calls = self._run({"policy": "nfs"}, policy_type="nfs")
+
+        module.fail_json.assert_not_called()
+        calls["update_policy"].assert_called_once()
+
+    def test_password_policy_cannot_be_deleted(self):
+        """Check mode reported changed; a real run fell into the quota delete"""
+        module, calls = self._run(
+            {"policy": "password", "state": "absent"}, policy_type="password"
+        )
+
+        module.exit_json.assert_called_once_with(changed=False)
+        module.warn.assert_called_once()
+        calls["delete_policy"].assert_not_called()
+
+    def test_password_policy_cannot_be_created_or_renamed(self):
+        module, calls = self._run({"policy": "password"}, status=400)
+        assert "creation" in module.fail_json.call_args[1]["msg"]
+        calls["create_policy"].assert_not_called()
+
+        module, calls = self._run(
+            {"policy": "password", "rename": "new-name"}, policy_type="password"
+        )
+        assert "rename" in module.fail_json.call_args[1]["msg"]
+        calls["rename_policy"].assert_not_called()
