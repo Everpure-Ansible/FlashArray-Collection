@@ -555,6 +555,96 @@ MAX_PASSWORD_AGE_VERSION = "2.39"
 CA_VERSION = "2.43"
 
 
+def require_rule_patch(module, array, method, what, release):
+    """Fail when the array cannot change a rule in place
+
+    The rule PATCH endpoints arrived later than the rules themselves, and
+    the SDK client of an older REST version has no such method at all.
+    """
+    if not hasattr(array, method):
+        module.fail_json(
+            msg="Changing {0} in place requires Purity//FA {1} or higher. "
+            "Remove the rule and add it again.".format(what, release)
+        )
+
+
+def snap_at_hour(module):
+    """Return snap_at as the 12-hour form convert_to_millisecs reads, or fail
+
+    Accepts an hour since midnight, 0 to 23, or 1AM to 12PM.
+    """
+    text = str(module.params["snap_at"]).strip().upper()
+    if text.isdigit() and int(text) <= 23:
+        hour = int(text)
+        return "{0}{1}".format(hour % 12 or 12, "AM" if hour < 12 else "PM")
+    if text[-2:] in ("AM", "PM") and text[:-2].isdigit() and 1 <= int(text[:-2]) <= 12:
+        return "{0}{1}".format(int(text[:-2]), text[-2:])
+    module.fail_json(
+        msg="snap_at '{0}' is not an hour: use 0 to 23, or 1AM to 12PM".format(
+            module.params["snap_at"]
+        )
+    )
+    return None
+
+
+def validate_snapshot_options(module):
+    """Check the snapshot rule options before the policy is created or changed"""
+    if not module.params.get("snap_client_name"):
+        return
+    every = module.params.get("snap_every")
+    keep_for = module.params.get("snap_keep_for")
+    if every is None or keep_for is None:
+        module.fail_json(msg="snap_client_name requires snap_every and snap_keep_for")
+    if keep_for < every:
+        module.fail_json(
+            msg="Retention period (snap_keep_for) cannot be less than snapshot interval (snap_every)."
+        )
+    if module.params.get("snap_at") not in (None, ""):
+        if every % 1440 != 0:
+            module.fail_json(
+                msg="snap_at time can only be set if snap_every is multiple of 1440"
+            )
+        module.params["snap_at"] = snap_at_hour(module)
+
+
+# What the REST API accepts for a password policy, as (lowest, highest)
+PASSWORD_RANGES = {
+    "max_login_attempts": (1, None),
+    "min_password_length": (1, 100),
+    "min_character_groups": (0, 4),
+    "min_characters_per_group": (1, None),
+    "password_history": (0, 64),
+}
+
+
+def validate_password_options(module):
+    """Check the password policy numbers the SDK would otherwise raise on"""
+    for option, (lowest, highest) in PASSWORD_RANGES.items():
+        value = module.params.get(option)
+        if value is None:
+            continue
+        if value < lowest or (highest is not None and value > highest):
+            module.fail_json(
+                msg="{0} must be {1}".format(
+                    option,
+                    (
+                        "at least {0}".format(lowest)
+                        if highest is None
+                        else "between {0} and {1}".format(lowest, highest)
+                    ),
+                )
+            )
+
+
+def existing_policy_type(res):
+    """The type of the policy a GET /policies returned, None when unknown"""
+    try:
+        policy_type = getattr(list(res.items)[0], "policy_type", None)
+    except (TypeError, IndexError):
+        return None
+    return policy_type if isinstance(policy_type, str) else None
+
+
 def check_renamed_policy(module, array):
     """Report on a rename whose source policy has already gone
 
@@ -1556,6 +1646,13 @@ def update_policy(module, array, api_version, all_squash):
                         f"Creating new rule for NFS policy {module.params['name']}",
                     )
             elif nfs_rule_differs(current_rule, fields):
+                require_rule_patch(
+                    module,
+                    array,
+                    "patch_policies_nfs_client_rules",
+                    "an NFS client rule",
+                    "6.10.4",
+                )
                 changed_rule = True
                 if not module.check_mode:
                     if PolicyRuleNfsClientPatch is None:
@@ -1841,6 +1938,13 @@ def update_policy(module, array, api_version, all_squash):
                     )
                 )
                 if rule_differs:
+                    require_rule_patch(
+                        module,
+                        array,
+                        "patch_policies_snapshot_rules",
+                        "a snapshot rule",
+                        "6.10.2",
+                    )
                     changed_rule = True
                     if not module.check_mode:
                         if PolicyRuleSnapshotPatch is None:
@@ -2025,10 +2129,10 @@ def update_policy(module, array, api_version, all_squash):
                 pwd_policy, "min_characters_per_group", None
             ),
             "min_password_length": getattr(pwd_policy, "min_password_length", None),
-            "min_password_age": getattr(pwd_policy, "min_password_age", 0),
-            "max_password_age": getattr(pwd_policy, "max_password_age", 0),
-            "max_login_attempts": getattr(pwd_policy, "max_login_attempts", 0),
-            "password_history": getattr(pwd_policy, "password_history", 0),
+            "min_password_age": getattr(pwd_policy, "min_password_age", None),
+            "max_password_age": getattr(pwd_policy, "max_password_age", None),
+            "max_login_attempts": getattr(pwd_policy, "max_login_attempts", None),
+            "password_history": getattr(pwd_policy, "password_history", None),
         }
         new_pwd_policy = current_pwd_policy.copy()
         if (
@@ -2074,16 +2178,15 @@ def update_policy(module, array, api_version, all_squash):
         ):
             new_pwd_policy["min_password_length"] = module.params["min_password_length"]
             changed = True
-        if (
-            module.params["min_password_age"]
-            and module.params["min_password_age"]
-            != current_pwd_policy["min_password_age"]
-        ):
+        # 0 is a value here: it switches the age rule off
+        if module.params["min_password_age"] is not None and module.params[
+            "min_password_age"
+        ] != (current_pwd_policy["min_password_age"] or 0):
             new_pwd_policy["min_password_age"] = module.params["min_password_age"]
             changed = True
-        if module.params["max_password_age"] and module.params[
+        if module.params["max_password_age"] is not None and module.params[
             "max_password_age"
-        ] != current_pwd_policy.get("max_password_age", 0):
+        ] != (current_pwd_policy["max_password_age"] or 0):
             new_pwd_policy["max_password_age"] = module.params["max_password_age"]
             changed = True
         if (
@@ -2110,9 +2213,9 @@ def update_policy(module, array, api_version, all_squash):
                     msg="lockout_duration cannot be cleared with 0; the minimum "
                     "accepted value is 1 second"
                 )
-            if (
-                module.params["lockout_duration"] * 1000
-                != current_pwd_policy["lockout_duration"]
+            # No lockout is reported as no field at all, the same as 0
+            if module.params["lockout_duration"] * 1000 != (
+                current_pwd_policy["lockout_duration"] or 0
             ):
                 new_pwd_policy["lockout_duration"] = (
                     module.params["lockout_duration"] * 1000
@@ -2125,17 +2228,14 @@ def update_policy(module, array, api_version, all_squash):
                 CONTEXT_VERSION,
                 module,
                 names=[module.params["name"]],
+                # Only what changes: a field the array does not report has
+                # no value the SDK model accepts
                 policy=PolicyPassword(
-                    max_login_attempts=new_pwd_policy["max_login_attempts"],
-                    min_password_length=new_pwd_policy["min_password_length"],
-                    password_history=new_pwd_policy["password_history"],
-                    min_password_age=new_pwd_policy["min_password_age"],
-                    max_password_age=new_pwd_policy.get("max_password_age"),
-                    min_character_groups=new_pwd_policy["min_character_groups"],
-                    min_characters_per_group=new_pwd_policy["min_characters_per_group"],
-                    enforce_username_check=new_pwd_policy["enforce_username_check"],
-                    enforce_dictionary_check=new_pwd_policy["enforce_dictionary_check"],
-                    lockout_duration=new_pwd_policy["lockout_duration"],
+                    **{
+                        key: value
+                        for key, value in new_pwd_policy.items()
+                        if value != current_pwd_policy[key]
+                    }
                 ),
             )
             check_response(
@@ -2305,6 +2405,13 @@ def update_policy(module, array, api_version, all_squash):
                         if new_notifications != current_rule_config["notifications"]:
                             new_rule_config["notifications"] = new_notifications
                     if new_rule_config != current_rule_config:
+                        require_rule_patch(
+                            module,
+                            array,
+                            "patch_policies_quota_rules",
+                            "a quota rule",
+                            "6.3.3",
+                        )
                         changed_rule = True
                         res = patch_with_context(
                             array,
@@ -2496,6 +2603,10 @@ def main():
         # Before any request: an unreadable limit parsed to 0, so the policy
         # was created and its rule then refused
         parse_size(module, "quota_limit")
+    if module.params["policy"] == "password":
+        validate_password_options(module)
+    if module.params["policy"] == "snapshot" and module.params["state"] == "present":
+        validate_snapshot_options(module)
     array = get_array(module)
     api_version = array.get_rest_version()
     if LooseVersion(MIN_REQUIRED_API_VERSION) > LooseVersion(api_version):
@@ -2613,7 +2724,26 @@ def main():
         module.fail_json(
             msg="all-squash is not supported in this version of Purity//FA"
         )
-    exists = bool(array.get_policies(names=[module.params["name"]]).status_code == 200)
+    res = array.get_policies(names=[module.params["name"]])
+    exists = bool(res.status_code == 200)
+    if exists:
+        current_type = existing_policy_type(res)
+        if current_type and current_type != module.params["policy"]:
+            module.fail_json(
+                msg="Policy {0} is a {1} policy, not a {2} policy".format(
+                    module.params["name"], current_type, module.params["policy"]
+                )
+            )
+    if module.params["policy"] == "password":
+        # Decided here so that check mode gives the answer a real run gives
+        if state == "absent":
+            if exists:
+                module.warn("Password policy deletion is not yet supported")
+            module.exit_json(changed=False)
+        if not exists:
+            module.fail_json(msg="Password policy creation is not yet supported")
+        if module.params["rename"]:
+            module.fail_json(msg="Password policy rename is not yet supported")
 
     if state == "present" and not exists and module.params["rename"]:
         check_renamed_policy(module, array)
