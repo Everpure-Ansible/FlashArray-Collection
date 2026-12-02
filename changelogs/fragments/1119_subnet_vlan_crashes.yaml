@@ -1,0 +1,5 @@
+bugfixes:
+  - "purefa_subnet - ``state=present`` no longer fails on an existing subnet that has no gateway or no VLAN."
+  - "purefa_subnet - ``vlan=0`` removes the VLAN tag of an existing subnet."
+  - "purefa_subnet - the ``mtu`` range is 1280 to 9216, the range the array accepts; a value outside it fails with a message."
+  - "purefa_vlan - an address can be added to a VLAN interface that was created without one."
