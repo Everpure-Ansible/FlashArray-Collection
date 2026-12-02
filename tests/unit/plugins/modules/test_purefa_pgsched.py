@@ -1303,3 +1303,85 @@ class TestDeleteScheduleSplitsBodies:
         # GET + frequency + enabled + source retention
         assert mock_get_with_context.call_count == 4
         mock_module.exit_json.assert_called_once_with(changed=True)
+
+
+class TestRetentionFieldsTheArrayLeavesOut:
+    """A group with a non-daily retention period, or one that keeps forever
+
+    Seen on hardware: the array returns no per_day for the first and no days
+    for the second, and every state=present run ended in AttributeError.
+    """
+
+    PARAMS = {
+        "name": "test-pg",
+        "schedule": "snapshot",
+        "context": "",
+        "enabled": None,
+        "snap_frequency": None,
+        "snap_at": None,
+        "days": None,
+        "per_day": None,
+        "all_for": None,
+    }
+
+    @staticmethod
+    def _retention(**fields):
+        retention = Mock(spec=list(fields))
+        for key, value in fields.items():
+            setattr(retention, key, value)
+        return retention
+
+    def _schedule(self, source, target):
+        schedule = Mock()
+        schedule.source_retention = source
+        schedule.target_retention = target
+        schedule.snapshot_schedule.frequency = 3600000
+        schedule.snapshot_schedule.enabled = True
+        schedule.snapshot_schedule.at = None
+        schedule.replication_schedule.frequency = 7200000
+        schedule.replication_schedule.enabled = True
+        schedule.replication_schedule.at = None
+        schedule.replication_schedule.blackout.start = 0
+        schedule.replication_schedule.blackout.end = 0
+        return schedule
+
+    @patch("plugins.modules.purefa_pgsched.get_with_context")
+    def test_unset_fields_are_neither_a_crash_nor_a_change(self, mock_get_with_context):
+        schedule = self._schedule(
+            self._retention(days=7, all_for_sec=86400),
+            self._retention(per_day=4, all_for_sec=86400),
+        )
+        mock_get_with_context.return_value = Mock(status_code=200, items=[schedule])
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = dict(self.PARAMS)
+
+        update_schedule(mock_module, Mock(), None, None)
+
+        mock_module.exit_json.assert_called_once_with(changed=False)
+        assert mock_get_with_context.call_count == 1
+
+    @patch("plugins.modules.purefa_pgsched.get_with_context")
+    def test_keep_forever_is_idempotent(self, mock_get_with_context):
+        """days -1 reads back as no days at all"""
+        schedule = self._schedule(
+            self._retention(per_day=4, all_for_sec=86400),
+            self._retention(days=7, per_day=4, all_for_sec=86400),
+        )
+        mock_get_with_context.return_value = Mock(status_code=200, items=[schedule])
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = dict(self.PARAMS)
+        mock_module.params["days"] = -1
+
+        update_schedule(mock_module, Mock(), None, None)
+
+        mock_module.exit_json.assert_called_once_with(changed=False)
+
+    def test_current_retention(self):
+        from plugins.modules.purefa_pgsched import _current_retention
+
+        assert _current_retention(self._retention(all_for_sec=60)) == (-1, None, 60)
+        assert _current_retention(
+            self._retention(days=3, per_day=2, all_for_sec=60)
+        ) == (3, 2, 60)

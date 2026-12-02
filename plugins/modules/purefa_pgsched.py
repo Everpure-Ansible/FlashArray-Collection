@@ -275,6 +275,22 @@ def _convert_to_seconds(hour):
     return (hour_value + 12) * 3600
 
 
+def _current_retention(retention):
+    """Return (days, per_day, all_for) of one side's retention
+
+    The array leaves per_day unset for a group whose retention period is not
+    one day, and days unset for a group that keeps its snapshots forever,
+    which is what days -1 asks for. The SDK raises AttributeError when an
+    unset field is read.
+    """
+    days = getattr(retention, "days", None)
+    return (
+        -1 if days is None else days,
+        getattr(retention, "per_day", None),
+        getattr(retention, "all_for_sec", None),
+    )
+
+
 def update_schedule(module, array, snap_time, repl_time):
     """
     Update Protection Group Schedule for snapshots and replication.
@@ -302,23 +318,29 @@ def update_schedule(module, array, snap_time, repl_time):
         schedule.replication_schedule.blackout = TimeWindow(start=0, end=0)
 
     # Current snapshot schedule
+    source_days, source_per_day, source_all_for = _current_retention(
+        getattr(schedule, "source_retention", None)
+    )
     current_snap = {
-        "days": schedule.source_retention.days,
+        "days": source_days,
         "snap_frequency": schedule.snapshot_schedule.frequency,
         "snap_enabled": schedule.snapshot_schedule.enabled,
         "snap_at": getattr(schedule.snapshot_schedule, "at", None),
-        "per_day": schedule.source_retention.per_day,
-        "all_for": schedule.source_retention.all_for_sec,
+        "per_day": source_per_day,
+        "all_for": source_all_for,
     }
+    target_days, target_per_day, target_all_for = _current_retention(
+        getattr(schedule, "target_retention", None)
+    )
 
     # Current replication schedule
     current_repl = {
         "replicate_frequency": schedule.replication_schedule.frequency,
         "replicate_enabled": schedule.replication_schedule.enabled,
         "replicate_at": getattr(schedule.replication_schedule, "at", None),
-        "target_days": schedule.target_retention.days,
-        "target_per_day": schedule.target_retention.per_day,
-        "target_all_for": schedule.target_retention.all_for_sec,
+        "target_days": target_days,
+        "target_per_day": target_per_day,
+        "target_all_for": target_all_for,
         "blackout_start": schedule.replication_schedule.blackout.start,
         "blackout_end": schedule.replication_schedule.blackout.end,
     }
