@@ -42,6 +42,11 @@ options:
     required: false
     default: minimum
 notes:
+  - An identity that is scoped to a realm may not read array-level objects.
+    The subsets that need them are left out of the result, C(default) is
+    reduced to the array name, version and object counts, and a warning names
+    both. The subsets C(hosts), C(hgroups), C(volumes), C(vgroups), C(pgroups),
+    C(pods), C(realms) and C(admins) report the objects of the realm.
   - The C(minimum), C(apps) and C(all) subsets return the array's replication
     connection key in C(default.connection_key). Treat the result as a secret
     and set C(no_log) on any task that prints it.
@@ -246,6 +251,33 @@ def _priority_adjustment(obj):
     if value is None:
         return "+", 0
     return operator or "+", value
+
+
+def generate_restricted_default_dict(array):
+    """The default section for an identity that may not read array-level objects
+
+    A realm-scoped administrator is refused the hardware, support, network
+    and file listings and is shown only part of the array record, so this
+    reports the array, the REST version and the counts of what it can list.
+    """
+    arrays = _items(array.get_arrays())
+    array_data = arrays[0] if arrays else None
+    default_info = {
+        "api_versions": array.get_rest_version(),
+        "array_name": getattr(array_data, "name", None),
+        "purity_version": getattr(array_data, "version", None),
+    }
+    for key, getter in (
+        ("hosts", "get_hosts"),
+        ("hostgroups", "get_host_groups"),
+        ("volumes", "get_volumes"),
+        ("snapshots", "get_volume_snapshots"),
+        ("volume_groups", "get_volume_groups"),
+        ("protection_groups", "get_protection_groups"),
+        ("pods", "get_pods"),
+    ):
+        default_info[key] = len(_items(getattr(array, getter)()))
+    return default_info
 
 
 def generate_default_dict(array):
@@ -4091,118 +4123,159 @@ def main():
         )
 
     info = {}
+    left_out = []
+    reduced = []
+    restricted = []
+
+    def is_restricted():
+        """Whether the array refuses this identity array-level reads, asked once"""
+        if not restricted:
+            status = getattr(array.get_hardware(limit=1), "status_code", None)
+            restricted.append(isinstance(status, int) and status != 200)
+        return restricted[0]
+
+    def gather(key, function, *args):
+        """Run one generator; a read the array refuses leaves its key out
+
+        The SDK answers a refused read with an ErrorResponse, which has no
+        items, and a realm-scoped identity is also shown records with fields
+        missing. Any other AttributeError is a defect and is raised.
+        """
+        try:
+            info[key] = function(*args)
+        except AttributeError as exc:
+            if "ErrorResponse" not in str(exc) and not is_restricted():
+                raise
+            left_out.append(key)
+            return False
+        return True
+
     performance = False
     if "minimum" in subset or "all" in subset or "apps" in subset:
-        info["default"] = generate_default_dict(array)
+        if not gather("default", generate_default_dict, array):
+            left_out.remove("default")
+            reduced.append("default")
+            info["default"] = generate_restricted_default_dict(array)
     if "performance" in subset or "all" in subset:
         performance = True
-        info["performance"] = generate_perf_dict(array)
+        gather("performance", generate_perf_dict, array)
     if "config" in subset or "all" in subset:
-        info["config"] = generate_config_dict(module, array)
+        gather("config", generate_config_dict, module, array)
     if "capacity" in subset or "all" in subset:
-        info["capacity"] = generate_capacity_dict(array)
+        gather("capacity", generate_capacity_dict, array)
     if "network" in subset or "all" in subset:
-        info["network"] = generate_network_dict(array, performance)
+        gather("network", generate_network_dict, array, performance)
     if "subnet" in subset or "all" in subset:
-        info["subnet"] = generate_subnet_dict(array)
+        gather("subnet", generate_subnet_dict, array)
     if "interfaces" in subset or "all" in subset:
-        info["interfaces"] = generate_interfaces_dict(array)
+        gather("interfaces", generate_interfaces_dict, array)
     if "hosts" in subset or "all" in subset:
-        info["hosts"] = generate_host_dict(array, performance)
+        gather("hosts", generate_host_dict, array, performance)
     if "volumes" in subset or "all" in subset:
-        info["volumes"] = generate_vol_dict(array, performance)
-        info["deleted_volumes"] = generate_del_vol_dict(array)
+        gather("volumes", generate_vol_dict, array, performance)
+        gather("deleted_volumes", generate_del_vol_dict, array)
     if "snapshots" in subset or "all" in subset:
-        info["snapshots"] = generate_snap_dict(array)
-        info["deleted_snapshots"] = generate_del_snap_dict(array)
+        gather("snapshots", generate_snap_dict, array)
+        gather("deleted_snapshots", generate_del_snap_dict, array)
     if "hgroups" in subset or "all" in subset:
-        info["hgroups"] = generate_hgroups_dict(array, performance)
+        gather("hgroups", generate_hgroups_dict, array, performance)
     if "pgroups" in subset or "all" in subset:
-        info["pgroups"] = generate_pgroups_dict(array)
-        info["deleted_pgroups"] = generate_del_pgroups_dict(array)
+        gather("pgroups", generate_pgroups_dict, array)
+        gather("deleted_pgroups", generate_del_pgroups_dict, array)
     if "pods" in subset or "all" in subset or "replication" in subset:
-        info["replica_links"] = generate_rl_dict(array)
-        info["pods"] = generate_pods_dict(array, performance)
-        info["deleted_pods"] = generate_del_pods_dict(array)
+        gather("replica_links", generate_rl_dict, array)
+        gather("pods", generate_pods_dict, array, performance)
+        gather("deleted_pods", generate_del_pods_dict, array)
     if "admins" in subset or "all" in subset:
-        info["admins"] = generate_admin_dict(array)
+        gather("admins", generate_admin_dict, array)
     if "vgroups" in subset or "all" in subset:
-        info["vgroups"] = generate_vgroups_dict(array, performance)
-        info["deleted_vgroups"] = generate_del_vgroups_dict(array)
+        gather("vgroups", generate_vgroups_dict, array, performance)
+        gather("deleted_vgroups", generate_del_vgroups_dict, array)
     if "offload" in subset or "all" in subset:
-        info["azure_offload"] = generate_azure_offload_dict(array)
-        info["nfs_offload"] = generate_nfs_offload_dict(array)
-        info["s3_offload"] = generate_s3_offload_dict(array)
+        gather("azure_offload", generate_azure_offload_dict, array)
+        gather("nfs_offload", generate_nfs_offload_dict, array)
+        gather("s3_offload", generate_s3_offload_dict, array)
     if "apps" in subset or "all" in subset:
-        if "CBS" not in info["default"]["array_model"]:
-            info["apps"] = generate_apps_dict(array)
+        if "CBS" not in str(info["default"].get("array_model")):
+            gather("apps", generate_apps_dict, array)
         else:
             info["apps"] = {}
         # The default section was read above only to tell CBS from a real
         # array; keep it when the caller actually asked for it
         if "minimum" not in subset and "all" not in subset:
             del info["default"]
+            reduced[:] = []
     if "arrays" in subset or "all" in subset:
-        info["arrays"] = generate_conn_array_dict(array)
+        gather("arrays", generate_conn_array_dict, array)
     if "certs" in subset or "all" in subset:
-        info["certs"] = generate_certs_dict(array)
+        gather("certs", generate_certs_dict, array)
     if "kmip" in subset or "all" in subset:
-        info["kmip"] = generate_kmip_dict(array)
+        gather("kmip", generate_kmip_dict, array)
     if "offload" in subset or "all" in subset:
-        info["google_offload"] = generate_google_offload_dict(array)
+        gather("google_offload", generate_google_offload_dict, array)
     if "filesystems" in subset or "all" in subset:
-        info["filesystems"] = generate_filesystems_dict(array, performance)
-        add_directory_quotas(array, info["filesystems"], api_version)
+        if gather("filesystems", generate_filesystems_dict, array, performance):
+            add_directory_quotas(array, info["filesystems"], api_version)
     if "policies" in subset or "all" in subset:
         user_map = bool(LooseVersion(NFS_USER_MAP_VERSION) <= LooseVersion(api_version))
         quota = bool(LooseVersion(DIR_QUOTA_API_VERSION) <= LooseVersion(api_version))
         autodir = bool(LooseVersion(AUTODIR_API_VERSION) <= LooseVersion(api_version))
-        info["policies"] = generate_policies_dict(array, quota, autodir, user_map)
+        gather("policies", generate_policies_dict, array, quota, autodir, user_map)
     if "clients" in subset or "all" in subset:
-        info["clients"] = generate_clients_dict(array)
+        gather("clients", generate_clients_dict, array)
     if "dir_snaps" in subset or "all" in subset:
-        info["dir_snaps"] = generate_dir_snaps_dict(array)
+        gather("dir_snaps", generate_dir_snaps_dict, array)
     if "snapshots" in subset or "all" in subset:
-        info["pg_snapshots"] = generate_pgsnaps_dict(array)
+        gather("pg_snapshots", generate_pgsnaps_dict, array)
     if "alerts" in subset or "all" in subset:
-        info["alerts"] = generate_alerts_dict(array)
+        gather("alerts", generate_alerts_dict, array)
     if LooseVersion(SUBS_API_VERSION) <= LooseVersion(api_version) and (
         "subscriptions" in subset or "all" in subset
     ):
-        info["subscriptions"] = generate_subs_dict(array)
+        gather("subscriptions", generate_subs_dict, array)
     if LooseVersion(VM_VERSION) <= LooseVersion(api_version) and (
         "virtual_machines" in subset or "all" in subset
     ):
-        info["virtual_machines"] = generate_vm_dict(array)
-        info["virtual_machines_snaps"] = generate_vmsnap_dict(array)
+        gather("virtual_machines", generate_vm_dict, array)
+        gather("virtual_machines_snaps", generate_vmsnap_dict, array)
     if LooseVersion(DSROLE_POLICY_API_VERSION) <= LooseVersion(api_version):
         if "realms" in subset or "all" in subset:
-            info["realms"] = generate_realms_dict(array, performance)
+            gather("realms", generate_realms_dict, array, performance)
     if LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version) and (
         "fleet" in subset or "all" in subset
     ):
-        info["fleet"] = generate_fleet_dict(array)
+        gather("fleet", generate_fleet_dict, array)
     if LooseVersion(WORKLOAD_API_VERSION) <= LooseVersion(api_version):
         if "presets" in subset or "all" in subset:
-            info["presets"] = generate_preset_dict(array)
+            gather("presets", generate_preset_dict, array)
         if "workloads" in subset or "all" in subset:
-            info["workloads"] = generate_workload_dict(array)
+            gather("workloads", generate_workload_dict, array)
     if LooseVersion(TGROUP_API_VERSION) <= LooseVersion(api_version) and (
         "tgroups" in subset or "all" in subset
     ):
-        info["tgroups"] = generate_tgroups_dict(array)
+        gather("tgroups", generate_tgroups_dict, array)
     if LooseVersion(SERVER_API_VERSION) <= LooseVersion(api_version) and (
         "servers" in subset or "all" in subset
     ):
-        info["servers"] = generate_servers_dict(module, array)
+        gather("servers", generate_servers_dict, module, array)
     if "replication" in subset or "all" in subset:
-        info["replication_performance"] = generate_replication_perf_dict(
-            array, api_version
+        gather(
+            "replication_performance",
+            generate_replication_perf_dict,
+            array,
+            api_version,
         )
     if "software" in subset or "all" in subset:
-        info["software"] = generate_software_dict(array, api_version)
+        gather("software", generate_software_dict, array, api_version)
     if "support" in subset or "all" in subset:
-        info["support"] = generate_support_dict(array, api_version)
+        gather("support", generate_support_dict, array, api_version)
+    if left_out or reduced:
+        module.warn(
+            "The array refused reads this identity may not make. "
+            "Left out: {0}. Reduced: {1}.".format(
+                ", ".join(left_out) or "nothing", ", ".join(reduced) or "nothing"
+            )
+        )
     module.exit_json(changed=False, purefa_info=info)
 
 

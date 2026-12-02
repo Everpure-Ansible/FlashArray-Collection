@@ -4627,3 +4627,134 @@ class TestConfigRoleMappings:
                 "source": None,
             }
         }
+
+
+REFUSED = AttributeError("'ErrorResponse' object has no attribute 'items'")
+
+
+class TestRefusedReadsLeaveSubsetsOut:
+    """A read the array refuses leaves a subset out instead of ending the run
+
+    Seen on hardware: a realm-scoped administrator got a traceback for the
+    default subset and thirteen others.
+    """
+
+    def _run(self, subsets, hardware_status=200, **effects):
+        from plugins.modules.purefa_info import main as info_main
+
+        module = Mock()
+        module.params = {"gather_subset": subsets}
+        array = Mock()
+        array.get_rest_version.return_value = "2.54"
+        array.get_hardware.return_value = Mock(status_code=hardware_status)
+        names = (
+            "generate_default_dict",
+            "generate_restricted_default_dict",
+            "generate_capacity_dict",
+            "generate_interfaces_dict",
+        )
+        patches = [
+            patch("plugins.modules.purefa_info.AnsibleModule", return_value=module),
+            patch("plugins.modules.purefa_info.get_array", return_value=array),
+        ]
+        for name in names:
+            effect = effects.get(name, {"ok": name})
+            if isinstance(effect, Exception):
+                patches.append(
+                    patch("plugins.modules.purefa_info." + name, side_effect=effect)
+                )
+            else:
+                patches.append(
+                    patch("plugins.modules.purefa_info." + name, return_value=effect)
+                )
+        for item in patches:
+            item.start()
+        try:
+            info_main()
+        finally:
+            for item in patches:
+                item.stop()
+        return module, array, module.exit_json.call_args[1]["purefa_info"]
+
+    def test_nothing_refused_means_no_warning_and_no_extra_request(self):
+        module, array, info = self._run(["capacity", "interfaces"])
+
+        assert sorted(info) == ["capacity", "interfaces"]
+        module.warn.assert_not_called()
+        array.get_hardware.assert_not_called()
+
+    def test_refused_read_leaves_the_subset_out(self):
+        module, array, info = self._run(
+            ["capacity", "interfaces"], generate_capacity_dict=REFUSED
+        )
+
+        assert sorted(info) == ["interfaces"]
+        assert "Left out: capacity." in module.warn.call_args[0][0]
+
+    def test_missing_field_is_still_a_defect_for_an_array_administrator(self):
+        import pytest
+
+        with pytest.raises(AttributeError):
+            self._run(
+                ["capacity"],
+                hardware_status=200,
+                generate_capacity_dict=AttributeError("encryption"),
+            )
+
+    def test_missing_field_is_expected_for_a_realm_scoped_identity(self):
+        """It is shown records with fields left out"""
+        module, array, info = self._run(
+            ["capacity", "interfaces"],
+            hardware_status=403,
+            generate_capacity_dict=AttributeError("encryption"),
+        )
+
+        assert sorted(info) == ["interfaces"]
+        array.get_hardware.assert_called_once_with(limit=1)
+
+    def test_default_falls_back_to_what_the_identity_can_read(self):
+        module, array, info = self._run(
+            ["minimum"],
+            generate_default_dict=REFUSED,
+            generate_restricted_default_dict={"array_name": "array1"},
+        )
+
+        assert info == {"default": {"array_name": "array1"}}
+        warning = module.warn.call_args[0][0]
+        assert "Left out: nothing." in warning
+        assert "Reduced: default." in warning
+
+    def test_restricted_default_counts_what_can_be_listed(self):
+        from plugins.modules.purefa_info import generate_restricted_default_dict
+
+        array = Mock()
+        array.get_rest_version.return_value = "2.54"
+        record = Mock(spec=["name", "version"])
+        record.name = "array1"
+        record.version = "6.10.6"
+        array.get_arrays.return_value = Mock(status_code=200, items=[record])
+        for getter in (
+            "get_hosts",
+            "get_host_groups",
+            "get_volume_snapshots",
+            "get_volume_groups",
+            "get_protection_groups",
+        ):
+            getattr(array, getter).return_value = Mock(
+                status_code=403, spec=["status_code"]
+            )
+        array.get_volumes.return_value = Mock(status_code=200, items=[Mock(), Mock()])
+        array.get_pods.return_value = Mock(status_code=200, items=[Mock()])
+
+        assert generate_restricted_default_dict(array) == {
+            "api_versions": "2.54",
+            "array_name": "array1",
+            "purity_version": "6.10.6",
+            "hosts": 0,
+            "hostgroups": 0,
+            "volumes": 2,
+            "snapshots": 0,
+            "volume_groups": 0,
+            "protection_groups": 0,
+            "pods": 1,
+        }
