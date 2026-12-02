@@ -593,7 +593,7 @@ class TestUpdateSubnetGateway:
         mock_subnet.prefix = "10.0.0.0/24"
         mock_subnet.mtu = 1500
         mock_subnet.vlan = 100
-        mock_subnet.gateway = None  # No gateway set - will be set to 0.0.0.0
+        mock_subnet.gateway = None  # No gateway set, the same as 0.0.0.0
         mock_subnet.enabled = True
 
         mock_array = Mock()
@@ -601,8 +601,9 @@ class TestUpdateSubnetGateway:
 
         update_subnet(mock_module, mock_array, mock_subnet)
 
-        # Changed is True because gateway is set from None to 0.0.0.0
-        mock_module.exit_json.assert_called_once_with(changed=True)
+        # A task that asks for nothing changes nothing
+        mock_array.patch_subnets.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=False)
 
     @patch("plugins.modules.purefa_subnet.check_response")
     def test_update_subnet_no_gateway_ipv6_sets_default(self, mock_check_response):
@@ -622,7 +623,7 @@ class TestUpdateSubnetGateway:
         mock_subnet.prefix = "2001:db8::/64"
         mock_subnet.mtu = 1500
         mock_subnet.vlan = 100
-        mock_subnet.gateway = None  # No gateway set - will be set to ::
+        mock_subnet.gateway = None  # No gateway set, the same as ::
         mock_subnet.enabled = True
 
         mock_array = Mock()
@@ -630,8 +631,9 @@ class TestUpdateSubnetGateway:
 
         update_subnet(mock_module, mock_array, mock_subnet)
 
-        # Changed is True because gateway is set from None to ::
-        mock_module.exit_json.assert_called_once_with(changed=True)
+        # A task that asks for nothing changes nothing
+        mock_array.patch_subnets.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=False)
 
     @patch("plugins.modules.purefa_subnet.check_response")
     def test_update_subnet_already_has_ipv4_gateway(self, mock_check_response):
@@ -772,7 +774,7 @@ class TestUpdateSubnetVlan:
         mock_subnet.name = "subnet1"
         mock_subnet.prefix = "10.0.0.0/24"
         mock_subnet.mtu = 1500
-        mock_subnet.vlan = None  # VLAN not set - will be normalized to 0
+        mock_subnet.vlan = None  # VLAN not set, the same as 0
         mock_subnet.gateway = "10.0.0.1"
         mock_subnet.enabled = True
 
@@ -781,8 +783,9 @@ class TestUpdateSubnetVlan:
 
         update_subnet(mock_module, mock_array, mock_subnet)
 
-        # Changed is True because vlan is normalized from None to 0
-        mock_module.exit_json.assert_called_once_with(changed=True)
+        # A task that asks for nothing changes nothing
+        mock_array.patch_subnets.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=False)
 
 
 class TestCreateSubnetGatewayValidation:
@@ -829,3 +832,123 @@ class TestCreateSubnetGatewayValidation:
 
         mock_array.post_subnets.assert_called_once()
         mock_module.exit_json.assert_called_once_with(changed=True)
+
+
+def _bare_subnet(**fields):
+    """A subnet as the SDK returns it: a field the array left out raises"""
+    base = {"name": "subnet1", "prefix": "10.0.0.0/24", "mtu": 1500, "enabled": True}
+    base.update(fields)
+    subnet = Mock(spec=list(base))
+    for key, value in base.items():
+        setattr(subnet, key, value)
+    return subnet
+
+
+def _subnet_module(**params):
+    module = Mock()
+    module.check_mode = False
+    module.params = {
+        "prefix": None,
+        "vlan": None,
+        "mtu": None,
+        "gateway": None,
+        "enabled": True,
+    }
+    module.params.update(params)
+    module.fail_json.side_effect = SystemExit(1)
+    return module
+
+
+class TestSubnetWithoutGatewayOrVlan:
+    """The array returns neither field for a subnet that has none
+
+    Seen on hardware: every state=present run on such a subnet ended in
+    AttributeError, and the module creates such subnets itself.
+    """
+
+    @patch("plugins.modules.purefa_subnet.check_response")
+    def test_second_run_of_a_create_without_gateway_or_vlan(self, mock_check_response):
+        module = _subnet_module(prefix="10.0.0.0/24")
+        array = Mock()
+
+        update_subnet(module, array, _bare_subnet())
+
+        array.patch_subnets.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @patch("plugins.modules.purefa_subnet.SubnetPatch")
+    @patch("plugins.modules.purefa_subnet.check_response")
+    def test_disable_and_mtu_change(self, mock_check_response, mock_patch):
+        module = _subnet_module(mtu=9000, enabled=False)
+        array = Mock()
+
+        update_subnet(module, array, _bare_subnet())
+
+        assert mock_patch.call_args_list[0][1] == {
+            "prefix": "10.0.0.0/24",
+            "mtu": 9000,
+            "vlan": 0,
+            "gateway": "0.0.0.0",
+        }
+        assert mock_patch.call_args_list[1][1] == {"enabled": False}
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @patch("plugins.modules.purefa_subnet.SubnetPatch")
+    @patch("plugins.modules.purefa_subnet.check_response")
+    def test_vlan_zero_removes_the_tag(self, mock_check_response, mock_patch):
+        """0 used to be read as not given"""
+        module = _subnet_module(vlan=0)
+        array = Mock()
+
+        update_subnet(module, array, _bare_subnet(vlan=100, gateway="10.0.0.1"))
+
+        assert mock_patch.call_args[1]["vlan"] == 0
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @patch("plugins.modules.purefa_subnet.check_response")
+    def test_new_prefix_must_hold_the_gateway_the_subnet_keeps(
+        self, mock_check_response
+    ):
+        import pytest
+
+        module = _subnet_module(prefix="192.168.0.0/24")
+        array = Mock()
+
+        with pytest.raises(SystemExit):
+            update_subnet(module, array, _bare_subnet(gateway="10.0.0.1"))
+
+        array.patch_subnets.assert_not_called()
+        assert "not compatible" in module.fail_json.call_args[1]["msg"]
+
+
+class TestSubnetMtuRange:
+    """The REST API takes 1280 to 9216; other values ended in a traceback"""
+
+    def _fails(self, function, module, *args):
+        import pytest
+
+        with pytest.raises(SystemExit):
+            function(module, *args)
+        return module.fail_json.call_args[1]["msg"]
+
+    def test_update_refuses_what_the_api_refuses(self):
+        for mtu in (568, 1279, 9217):
+            module = _subnet_module(mtu=mtu)
+            message = self._fails(update_subnet, module, Mock(), _bare_subnet())
+            assert "1280 to 9216" in message
+
+    def test_create_refuses_what_the_api_refuses(self):
+        module = _subnet_module(prefix="10.0.0.0/24", mtu=1279)
+        module.params["name"] = "subnet1"
+
+        assert "1280 to 9216" in self._fails(create_subnet, module, Mock())
+
+    @patch("plugins.modules.purefa_subnet.SubnetPatch")
+    @patch("plugins.modules.purefa_subnet.check_response")
+    def test_the_largest_mtu_is_accepted(self, mock_check_response, mock_patch):
+        module = _subnet_module(mtu=9216)
+
+        update_subnet(module, Mock(), _bare_subnet())
+
+        assert mock_patch.call_args[1]["mtu"] == 9216
+        module.fail_json.assert_not_called()

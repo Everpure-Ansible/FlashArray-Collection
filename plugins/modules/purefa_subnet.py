@@ -51,16 +51,18 @@ options:
     description:
     - IPv4 or IPv6 address of subnet gateway.
     - To clear the gateway enter "0.0.0.0" or "::" depending on IP type
+    - A new I(prefix) has to contain the gateway the subnet keeps.
     required: false
     type: str
   mtu:
     description:
-      - MTU size of the subnet. Range is 568 to 9000.
+      - MTU size of the subnet. Range is 1280 to 9216.
     required: false
     type: int
   vlan:
     description:
       - VLAN ID. Range is 0 to 4094.
+      - C(0) removes the VLAN tag from an existing subnet.
     required: false
     type: int
 extends_documentation_fragment:
@@ -121,6 +123,10 @@ from ansible_collections.everpure.flasharray.plugins.module_utils.api_helpers im
     check_response,
 )
 
+# The range the REST API accepts
+MIN_MTU = 1280
+MAX_MTU = 9216
+
 
 def _get_subnet(module, array):
     """Return subnet or None"""
@@ -133,67 +139,40 @@ def _get_subnet(module, array):
 def update_subnet(module, array, subnet):
     """Modify subnet settings"""
     changed = False
+    address = str(subnet.prefix.split("/", 1)[0])
+    if valid_ipv4(address):
+        no_gateway = "0.0.0.0"
+    elif valid_ipv6(address):
+        no_gateway = "::"
+    else:
+        module.fail_json(msg="Prefix address is not valid IPv4 or IPv6")
+    # The array leaves out the gateway and the VLAN of a subnet that has none
     current_state = {
         "mtu": subnet.mtu,
-        "vlan": getattr(subnet, "vlan", 0),
+        "vlan": getattr(subnet, "vlan", None) or 0,
         "prefix": subnet.prefix,
-        "gateway": getattr(subnet, "gateway", None),
+        "gateway": getattr(subnet, "gateway", None) or no_gateway,
     }
-    address = str(subnet.prefix.split("/", 1)[0])
-    if not current_state["gateway"]:
-        if valid_ipv4(address):
-            current_state["gateway"] = "0.0.0.0"
-        elif valid_ipv6(address):
-            current_state["gateway"] = "::"
-        else:
-            module.fail_json(msg="Prefix address is not valid IPv4 or IPv6")
 
-    if not module.params["prefix"]:
-        prefix = subnet.prefix
+    prefix = module.params["prefix"] or current_state["prefix"]
+    if module.params["vlan"] is None:
+        vlan = current_state["vlan"]
     else:
-        if module.params["gateway"] and not (
-            module.params["gateway"] in ["0.0.0.0", "::"]
-        ):
-            if module.params["gateway"] and module.params["gateway"] not in IPNetwork(
-                module.params["prefix"]
-            ):
-                module.fail_json(msg="Gateway and subnet are not compatible.")
-            elif (
-                not module.params["gateway"]
-                and subnet.gateway
-                and subnet.gateway not in IPNetwork(module.params["prefix"])
-            ):
-                module.fail_json(msg="Gateway and subnet are not compatible.")
-        prefix = module.params["prefix"]
-    if not module.params["vlan"]:
-        vlan = subnet.vlan
-        if not vlan:
-            vlan = 0
-    else:
-        if not 0 <= module.params["vlan"] <= 4094:
-            module.fail_json(
-                msg="VLAN {0} is out of range (0 to 4094)".format(module.params["vlan"])
-            )
-        else:
-            vlan = module.params["vlan"]
+        vlan = module.params["vlan"]
+        if not 0 <= vlan <= 4094:
+            module.fail_json(msg="VLAN {0} is out of range (0 to 4094)".format(vlan))
     if not module.params["mtu"]:
-        mtu = subnet.mtu
+        mtu = current_state["mtu"]
     else:
-        if not 568 <= module.params["mtu"] <= 9000:
+        mtu = module.params["mtu"]
+        if not MIN_MTU <= mtu <= MAX_MTU:
             module.fail_json(
-                msg="MTU {0} is out of range (568 to 9000)".format(module.params["mtu"])
+                msg="MTU {0} is out of range ({1} to {2})".format(mtu, MIN_MTU, MAX_MTU)
             )
-        else:
-            mtu = module.params["mtu"]
-    if not module.params["gateway"]:
-        gateway = subnet.gateway
-    else:
-        if module.params["gateway"] and not (
-            module.params["gateway"] in ["0.0.0.0", "::"]
-        ):
-            if module.params["gateway"] not in IPNetwork(prefix):
-                module.fail_json(msg="Gateway and subnet are not compatible.")
-        gateway = module.params["gateway"]
+    gateway = module.params["gateway"] or current_state["gateway"]
+    # A new prefix has to hold the gateway the subnet keeps as well
+    if gateway not in ["0.0.0.0", "::"] and gateway not in IPNetwork(prefix):
+        module.fail_json(msg="Gateway and subnet are not compatible.")
     new_state = {"prefix": prefix, "mtu": mtu, "gateway": gateway, "vlan": vlan}
     if new_state != current_state:
         changed = True
@@ -250,9 +229,11 @@ def create_subnet(module, array):
         vlan = 0
     mtu = 1500  # Initialize at default value
     if module.params["mtu"]:
-        if not 568 <= module.params["mtu"] <= 9000:
+        if not MIN_MTU <= module.params["mtu"] <= MAX_MTU:
             module.fail_json(
-                msg="MTU {0} is out of range (568 to 9000)".format(module.params["mtu"])
+                msg="MTU {0} is out of range ({1} to {2})".format(
+                    module.params["mtu"], MIN_MTU, MAX_MTU
+                )
             )
         else:
             mtu = module.params["mtu"]
