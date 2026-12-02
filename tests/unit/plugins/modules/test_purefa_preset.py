@@ -2569,7 +2569,7 @@ class TestCreate:
         array = _FakeFleet()
         run = _run_main(_params(), array, sdk=False)
         assert run.kind == "fail"
-        assert "py-pure-client sdk 1.88.0 or later is required" in run.result["msg"]
+        assert "py-pure-client sdk 1.95.0 or later is required" in run.result["msg"]
         run.get_array.assert_not_called()
 
     def test_failed_create_reports_every_distinct_error(self):

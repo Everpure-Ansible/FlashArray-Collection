@@ -46,6 +46,7 @@ except ImportError:
 
 HAS_PYPURECLIENT = True
 try:
+    import pypureclient
     from pypureclient import flasharray
     from pypureclient import configuration as pure_configuration
 except ImportError:
@@ -54,11 +55,15 @@ except ImportError:
 import os
 from os import environ
 import platform
+import re
 import shutil
 import tempfile
 
 VERSION = 1.5
 USER_AGENT_BASE = "Ansible"
+# Older releases cannot send the quota and QoS updates the modules make, and
+# do not back off when the array rate limits requests.
+MIN_PYPURECLIENT_VERSION = "1.95.0"
 
 # The options that select an authentication mode, with their environment
 # variables, in the order used when the environment has to pick the mode.
@@ -76,6 +81,32 @@ PRIVATE_KEY_SET = (
 )
 ENV_TRUE = ("1", "true", "yes", "on", "y", "t")
 ENV_FALSE = ("0", "false", "no", "off", "n", "f")
+
+
+def _version_key(version):
+    """The leading numbers of a version string, as a tuple that compares"""
+    key = []
+    for part in str(version).split(".")[:3]:
+        number = re.match(r"\d+", part)
+        key.append(int(number.group()) if number else 0)
+    return tuple(key)
+
+
+def check_sdk_version(module):
+    """Fail when the installed py-pure-client is older than the modules need
+
+    Too old an SDK otherwise shows as a traceback from one of its models, or
+    as a task that reports a change the array never received.
+    """
+    installed = getattr(pypureclient, "__version__", None)
+    if isinstance(installed, str) and _version_key(installed) < _version_key(
+        MIN_PYPURECLIENT_VERSION
+    ):
+        module.fail_json(
+            msg="py-pure-client >= {0} is required, found {1}".format(
+                MIN_PYPURECLIENT_VERSION, installed
+            )
+        )
 
 
 def get_credentials(module):
@@ -229,6 +260,7 @@ def get_array(module):
         }
     if not HAS_PYPURECLIENT:
         module.fail_json(msg="py-pure-client and/or requests are not installed.")
+    check_sdk_version(module)
 
     target = module.params["fa_url"] or environ.get("PUREFA_URL")
     mode, credentials = get_credentials(module)
