@@ -1,0 +1,2 @@
+bugfixes:
+  - "purefa_info - a realm-scoped identity no longer gets a traceback; subsets the array refuses are left out with a warning and ``default`` is reduced."
