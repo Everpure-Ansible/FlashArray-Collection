@@ -143,8 +143,9 @@ POLICY_REALMS_API_VERSION = "2.55"
 # bandwidth_floor and iops_floor joined the realm QoS object in this version
 FLOOR_API_VERSION = "2.47"
 # The support and software read endpoints each arrived separately
-SOFTWARE_STEPS_API_VERSION = "2.2"
-SOFTWARE_VERSIONS_API_VERSION = "2.9"
+SOFTWARE_API_VERSION = "2.2"
+SOFTWARE_BUNDLE_API_VERSION = "2.5"
+SOFTWARE_CHECK_API_VERSION = "2.9"
 SOFTWARE_PATCHES_API_VERSION = "2.17"
 SUPPORT_DIAGS_API_VERSION = "2.36"
 SUPPORT_MANIFEST_API_VERSION = "2.51"
@@ -3738,56 +3739,174 @@ def generate_realms_dict(array, performance):
     return realms_info
 
 
-def generate_software_dict(array, api_version):
-    """Return the software versions, patch catalogue and upgrade history
+def _software_patch_dict(patch):
+    """The fields of a software patch, from the catalogue or the array's list"""
+    return {
+        "description": getattr(patch, "description", None),
+        "details": getattr(patch, "details", None),
+        "status": getattr(patch, "status", None),
+        "progress": getattr(patch, "progress", None),
+        "alert_code": getattr(patch, "alert_code", None),
+        "ha_reduction_required": getattr(patch, "ha_reduction_required", None),
+    }
 
-    Each of the three endpoints arrived in a different release, so each is
-    guarded on its own rather than the newest of the three.
+
+def generate_software_dict(array, api_version):
+    """Software catalogue, packages, bundles, checks, patches and upgrades
+
+    The endpoints arrived in different releases, so each group is guarded on
+    its own. Every version and package is named after the software, and
+    checks, installations and steps repeat their names, so versions are keyed
+    on the version and the rest on id. Times are reported as the array
+    returns them.
     """
-    software_info = {"versions": {}, "patches": {}, "installation_steps": {}}
-    if LooseVersion(SOFTWARE_VERSIONS_API_VERSION) <= LooseVersion(api_version):
+    software_info = {
+        "versions": {},
+        "packages": {},
+        "bundles": {},
+        "checks": {},
+        "patches": {},
+        "installations": {},
+        "installation_steps": {},
+    }
+    if LooseVersion(SOFTWARE_CHECK_API_VERSION) <= LooseVersion(api_version):
         res = array.get_software_versions()
         if res.status_code == 200:
             for version in list(res.items):
-                software_info["versions"][version.name] = {
+                software_info["versions"][version.version] = {
+                    "name": getattr(version, "name", None),
                     "version": getattr(version, "version", None),
                     "release_family": getattr(version, "release_family", None),
                     "details": getattr(version, "details", None),
-                    "upgrade_hops": getattr(version, "upgrade_hops", None),
+                    "upgrade_hops": list(getattr(version, "upgrade_hops", None) or []),
+                }
+        res = array.get_software_check()
+        if res.status_code == 200:
+            for task in list(res.items):
+                software_info["checks"][task.id] = {
+                    "name": getattr(task, "name", None),
+                    "status": getattr(task, "status", None),
+                    "software_name": getattr(task, "software_name", None),
+                    "software_version": getattr(task, "software_version", None),
+                    "software_upgrade_hops": list(
+                        getattr(task, "software_upgrade_hops", None) or []
+                    ),
+                    "start_time": getattr(task, "start_time", None),
+                    "end_time": getattr(task, "end_time", None),
+                    "details": getattr(task, "details", None),
+                    "checks": [
+                        {
+                            "name": getattr(check, "name", None),
+                            "status": getattr(check, "status", None),
+                            "details": getattr(check, "details", None),
+                        }
+                        for check in (getattr(task, "checks", None) or [])
+                    ],
+                }
+    if LooseVersion(SOFTWARE_BUNDLE_API_VERSION) <= LooseVersion(api_version):
+        res = array.get_software_bundle()
+        if res.status_code == 200:
+            for bundle in list(res.items):
+                software_info["bundles"][bundle.id] = {
+                    "source": getattr(bundle, "source", None),
+                    "status": getattr(bundle, "status", None),
+                    "software_name": getattr(bundle, "software_name", None),
+                    "software_version": getattr(bundle, "software_version", None),
+                    "download_progress": getattr(bundle, "download_progress", None),
+                    "bytes_downloaded": getattr(bundle, "bytes_downloaded", None),
+                    "bytes_total": getattr(bundle, "bytes_total", None),
+                    "created": getattr(bundle, "created", None),
+                    "details": getattr(bundle, "details", None),
                 }
     if LooseVersion(SOFTWARE_PATCHES_API_VERSION) <= LooseVersion(api_version):
         res = array.get_software_patches_catalog()
         if res.status_code == 200:
             for patch in list(res.items):
-                software_info["patches"][patch.name] = {
-                    "description": getattr(patch, "description", None),
-                    "details": getattr(patch, "details", None),
-                    "status": getattr(patch, "status", None),
-                    "progress": getattr(patch, "progress", None),
-                    "alert_code": getattr(patch, "alert_code", None),
-                    "ha_reduction_required": getattr(
-                        patch, "ha_reduction_required", None
-                    ),
+                software_info["patches"][patch.name] = _software_patch_dict(patch)
+        # the catalogue describes a patch; its status and progress on this
+        # array are only in the array's own list
+        res = array.get_software_patches()
+        if res.status_code == 200:
+            for patch in list(res.items):
+                known = software_info["patches"].setdefault(patch.name, {})
+                for field, value in _software_patch_dict(patch).items():
+                    if value is not None or field not in known:
+                        known[field] = value
+    if LooseVersion(SOFTWARE_API_VERSION) <= LooseVersion(api_version):
+        res = array.get_software()
+        if res.status_code == 200:
+            for package in list(res.items):
+                # the array keeps cancelled downloads, so a version can repeat
+                software_info["packages"][package.id] = {
+                    "name": getattr(package, "name", None),
+                    "version": getattr(package, "version", None),
+                    "status": getattr(package, "status", None),
+                    "progress": getattr(package, "progress", None),
+                    "details": getattr(package, "details", None),
+                    "payload_id": getattr(package, "payload_id", None),
+                    "upgrade_hops": list(getattr(package, "upgrade_hops", None) or []),
+                    "upgrade_plan": [
+                        {
+                            "step_name": getattr(step, "step_name", None),
+                            "hop_version": getattr(step, "hop_version", None),
+                            "description": getattr(step, "description", None),
+                        }
+                        for step in (getattr(package, "upgrade_plan", None) or [])
+                    ],
                 }
-    if LooseVersion(SOFTWARE_STEPS_API_VERSION) <= LooseVersion(api_version):
+        res = array.get_software_installations()
+        if res.status_code == 200:
+            for installation in list(res.items):
+                software_info["installations"][installation.id] = {
+                    "name": getattr(installation, "name", None),
+                    "status": getattr(installation, "status", None),
+                    "mode": getattr(installation, "mode", None),
+                    "software": getattr(
+                        getattr(installation, "software", None), "id", None
+                    ),
+                    "current_step_id": getattr(installation, "current_step_id", None),
+                    "start_time": getattr(installation, "start_time", None),
+                    "end_time": getattr(installation, "end_time", None),
+                    "details": getattr(installation, "details", None),
+                    "override_checks": [
+                        {
+                            "name": getattr(check, "name", None),
+                            "args": getattr(check, "args", None),
+                            "persistent": getattr(check, "persistent", None),
+                        }
+                        for check in (
+                            getattr(installation, "override_checks", None) or []
+                        )
+                    ],
+                    "upgrade_parameters": [
+                        {
+                            "name": getattr(parameter, "name", None),
+                            "value": getattr(parameter, "value", None),
+                        }
+                        for parameter in (
+                            getattr(installation, "upgrade_parameters", None) or []
+                        )
+                    ],
+                }
         res = array.get_software_installation_steps()
         if res.status_code == 200:
             for step in list(res.items):
-                # steps repeat their name across upgrades, so key on the id
+                installation = getattr(step, "installation", None)
                 software_info["installation_steps"][step.id] = {
                     "name": getattr(step, "name", None),
                     "description": getattr(step, "description", None),
                     "details": getattr(step, "details", None),
                     "status": getattr(step, "status", None),
                     "hop_version": getattr(step, "hop_version", None),
-                    "installation": getattr(
-                        getattr(step, "installation", None), "name", None
-                    ),
+                    "installation": getattr(installation, "name", None),
+                    "installation_id": getattr(installation, "id", None),
                     "start_time": getattr(step, "start_time", None),
                     "end_time": getattr(step, "end_time", None),
                     "checks": [
                         {
                             "name": getattr(check, "name", None),
+                            "status": getattr(check, "status", None),
+                            "overridable": getattr(check, "overridable", None),
                             "details": getattr(check, "details", None),
                         }
                         for check in (getattr(step, "checks", None) or [])

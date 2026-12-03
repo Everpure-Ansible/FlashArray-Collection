@@ -2933,90 +2933,380 @@ class TestGenerateClientsDict:
 class TestGenerateSoftwareDict:
     """Tests for generate_software_dict"""
 
+    EMPTY = {
+        "versions": {},
+        "packages": {},
+        "bundles": {},
+        "checks": {},
+        "patches": {},
+        "installations": {},
+        "installation_steps": {},
+    }
+    METHODS = (
+        "get_software",
+        "get_software_bundle",
+        "get_software_check",
+        "get_software_installations",
+        "get_software_installation_steps",
+        "get_software_patches",
+        "get_software_patches_catalog",
+        "get_software_versions",
+    )
+
     @staticmethod
-    def _array(**responses):
+    def _item(**fields):
+        """A record that, like an SDK model, has only the fields it was given"""
+        item = Mock(spec=list(fields))
+        for field, value in fields.items():
+            setattr(item, field, value)
+        return item
+
+    @classmethod
+    def _array(cls, **responses):
+        """An array whose software reads return nothing unless given items"""
         array = Mock()
-        for name, value in responses.items():
-            getattr(array, name).return_value = value
+        for method in cls.METHODS:
+            getattr(array, method).return_value = Mock(
+                status_code=200, items=responses.get(method, [])
+            )
         return array
 
     def test_each_endpoint_guarded_on_its_own_version(self):
         """Test an array too old for one endpoint still reports the others
 
-        The three endpoints arrived in 2.2, 2.9 and 2.17, so a single floor
+        The endpoints arrived in 2.2, 2.5, 2.9 and 2.17, so a single floor
         would hide data an older array can serve.
         """
         from plugins.modules.purefa_info import generate_software_dict
 
-        step = Mock()
-        step.id = "step-1"
-        step.name = "pre-upgrade check"
-        step.status = "finished"
-        step.checks = []
-        array = self._array(
-            get_software_installation_steps=Mock(status_code=200, items=[step]),
-        )
+        step = self._item(id="step-1", name="pre-upgrade check", checks=[])
+        array = self._array(get_software_installation_steps=[step])
 
         out = generate_software_dict(array, "2.2")
 
         assert list(out["installation_steps"]) == ["step-1"]
-        assert out["versions"] == {}
-        assert out["patches"] == {}
+        array.get_software.assert_called_once()
+        array.get_software_installations.assert_called_once()
+        array.get_software_bundle.assert_not_called()
         array.get_software_versions.assert_not_called()
+        array.get_software_check.assert_not_called()
         array.get_software_patches_catalog.assert_not_called()
+        array.get_software_patches.assert_not_called()
 
-    def test_all_three_on_a_current_array(self):
+        generate_software_dict(array, "2.5")
+        array.get_software_bundle.assert_called_once()
+        array.get_software_check.assert_not_called()
+
+        generate_software_dict(array, "2.9")
+        array.get_software_check.assert_called_once()
+        array.get_software_versions.assert_called_once()
+        array.get_software_patches.assert_not_called()
+
+    def test_every_group_on_a_current_array(self):
         from plugins.modules.purefa_info import generate_software_dict
 
-        version = Mock()
-        version.name = "6.10.6"
-        patch = Mock()
-        patch.name = "patch-1"
-        step = Mock()
-        step.id = "step-1"
-        step.checks = []
         array = self._array(
-            get_software_versions=Mock(status_code=200, items=[version]),
-            get_software_patches_catalog=Mock(status_code=200, items=[patch]),
-            get_software_installation_steps=Mock(status_code=200, items=[step]),
+            get_software_versions=[self._item(name="Purity//FA", version="6.12.5")],
+            get_software=[self._item(id="205912", version="6.4.2")],
+            get_software_bundle=[self._item(id="bundle-1")],
+            get_software_check=[self._item(id="check-1")],
+            get_software_patches_catalog=[self._item(name="patch-1")],
+            get_software_installations=[self._item(id="install-1")],
+            get_software_installation_steps=[self._item(id="step-1")],
         )
 
         out = generate_software_dict(array, "2.56")
 
-        assert list(out["versions"]) == ["6.10.6"]
+        assert list(out["versions"]) == ["6.12.5"]
+        assert list(out["packages"]) == ["205912"]
+        assert list(out["bundles"]) == ["bundle-1"]
+        assert list(out["checks"]) == ["check-1"]
         assert list(out["patches"]) == ["patch-1"]
+        assert list(out["installations"]) == ["install-1"]
         assert list(out["installation_steps"]) == ["step-1"]
+
+    def test_versions_keyed_on_version_not_name(self):
+        """Every version is named after the software, so the name is no key"""
+        from plugins.modules.purefa_info import generate_software_dict
+
+        array = self._array(
+            get_software_versions=[
+                self._item(
+                    name="Purity//FA",
+                    version="6.12.5",
+                    release_family="6.12",
+                    upgrade_hops=["6.12.4", "6.12.5"],
+                ),
+                self._item(name="Purity//FA", version="6.12.6"),
+            ]
+        )
+
+        out = generate_software_dict(array, "2.56")
+
+        assert sorted(out["versions"]) == ["6.12.5", "6.12.6"]
+        assert out["versions"]["6.12.5"] == {
+            "name": "Purity//FA",
+            "version": "6.12.5",
+            "release_family": "6.12",
+            "details": None,
+            "upgrade_hops": ["6.12.4", "6.12.5"],
+        }
+        assert out["versions"]["6.12.6"]["upgrade_hops"] == []
+
+    def test_packages_keyed_on_id_not_version(self):
+        """A cancelled download stays listed, so one version can appear twice"""
+        from plugins.modules.purefa_info import generate_software_dict
+
+        plan = self._item(
+            step_name="pre-upgrade check",
+            hop_version="6.1.0",
+            description="Run upgrade checks for pre-upgrade",
+        )
+        array = self._array(
+            get_software=[
+                self._item(
+                    id="105340", name="Purity//FA", version="6.1.0", status="cancelled"
+                ),
+                self._item(
+                    id="105534",
+                    name="Purity//FA",
+                    version="6.1.0",
+                    status="installed",
+                    progress=1.0,
+                    upgrade_hops=["6.0.4", "6.1.0"],
+                    upgrade_plan=[plan],
+                ),
+            ]
+        )
+
+        out = generate_software_dict(array, "2.56")
+
+        assert sorted(out["packages"]) == ["105340", "105534"]
+        assert out["packages"]["105340"]["status"] == "cancelled"
+        assert out["packages"]["105340"]["upgrade_plan"] == []
+        assert out["packages"]["105534"] == {
+            "name": "Purity//FA",
+            "version": "6.1.0",
+            "status": "installed",
+            "progress": 1.0,
+            "details": None,
+            "payload_id": None,
+            "upgrade_hops": ["6.0.4", "6.1.0"],
+            "upgrade_plan": [
+                {
+                    "step_name": "pre-upgrade check",
+                    "hop_version": "6.1.0",
+                    "description": "Run upgrade checks for pre-upgrade",
+                }
+            ],
+        }
+
+    def test_check_task_reports_each_check(self):
+        from plugins.modules.purefa_info import generate_software_dict
+
+        task = self._item(
+            id="check-1",
+            name="Purity//FA_6.4.4",
+            status="failed",
+            software_name="Purity//FA",
+            software_version="6.4.4",
+            software_upgrade_hops=["6.4.2", "6.4.4"],
+            start_time=1682443260000,
+            end_time=1682443500000,
+            details="Finished checks",
+            checks=[
+                self._item(name="HardwareCheck", status="passed", details="ok"),
+                self._item(name="UpgradeBlockerAlerts", status="failed"),
+            ],
+        )
+        array = self._array(get_software_check=[task])
+
+        out = generate_software_dict(array, "2.56")
+
+        assert out["checks"]["check-1"] == {
+            "name": "Purity//FA_6.4.4",
+            "status": "failed",
+            "software_name": "Purity//FA",
+            "software_version": "6.4.4",
+            "software_upgrade_hops": ["6.4.2", "6.4.4"],
+            "start_time": 1682443260000,
+            "end_time": 1682443500000,
+            "details": "Finished checks",
+            "checks": [
+                {"name": "HardwareCheck", "status": "passed", "details": "ok"},
+                {"name": "UpgradeBlockerAlerts", "status": "failed", "details": None},
+            ],
+        }
+
+    def test_bundle_fields(self):
+        from plugins.modules.purefa_info import generate_software_dict
+
+        bundle = self._item(
+            id="bundle-1",
+            source="https://repo.example.com/purity.tar",
+            status="downloading",
+            download_progress=0.5,
+            bytes_downloaded=50,
+            bytes_total=100,
+        )
+        array = self._array(get_software_bundle=[bundle])
+
+        out = generate_software_dict(array, "2.56")
+
+        assert out["bundles"]["bundle-1"] == {
+            "source": "https://repo.example.com/purity.tar",
+            "status": "downloading",
+            "software_name": None,
+            "software_version": None,
+            "download_progress": 0.5,
+            "bytes_downloaded": 50,
+            "bytes_total": 100,
+            "created": None,
+            "details": None,
+        }
+
+    def test_patch_status_comes_from_the_array_list(self):
+        """The catalogue describes a patch but carries no status or progress"""
+        from plugins.modules.purefa_info import generate_software_dict
+
+        array = self._array(
+            get_software_patches_catalog=[
+                self._item(
+                    name="patch-1",
+                    description="Security patch",
+                    alert_code=10283,
+                    ha_reduction_required=False,
+                ),
+                self._item(name="patch-2", description="Not started"),
+            ],
+            get_software_patches=[
+                self._item(name="patch-1", status="installed", progress=1.0),
+                self._item(name="patch-3", status="downloading", progress=0.2),
+            ],
+        )
+
+        out = generate_software_dict(array, "2.56")
+
+        assert sorted(out["patches"]) == ["patch-1", "patch-2", "patch-3"]
+        assert out["patches"]["patch-1"] == {
+            "description": "Security patch",
+            "details": None,
+            "status": "installed",
+            "progress": 1.0,
+            "alert_code": 10283,
+            "ha_reduction_required": False,
+        }
+        assert out["patches"]["patch-2"]["status"] is None
+        assert out["patches"]["patch-3"] == {
+            "description": None,
+            "details": None,
+            "status": "downloading",
+            "progress": 0.2,
+            "alert_code": None,
+            "ha_reduction_required": None,
+        }
+
+    def test_installation_fields(self):
+        from plugins.modules.purefa_info import generate_software_dict
+
+        installation = self._item(
+            id="install-1",
+            name="Purity//FA_2023-02-23 11:47:13.022",
+            status="paused",
+            mode="interactive",
+            software=self._item(id="205912", name="Purity//FA"),
+            current_step_id="step-1",
+            start_time=1677181633022,
+            override_checks=[
+                self._item(name="HostIOCheck", args="host01", persistent=True)
+            ],
+            upgrade_parameters=[self._item(name="parameter", value="on")],
+        )
+        array = self._array(get_software_installations=[installation])
+
+        out = generate_software_dict(array, "2.56")
+
+        assert out["installations"]["install-1"] == {
+            "name": "Purity//FA_2023-02-23 11:47:13.022",
+            "status": "paused",
+            "mode": "interactive",
+            "software": "205912",
+            "current_step_id": "step-1",
+            "start_time": 1677181633022,
+            "end_time": None,
+            "details": None,
+            "override_checks": [
+                {"name": "HostIOCheck", "args": "host01", "persistent": True}
+            ],
+            "upgrade_parameters": [{"name": "parameter", "value": "on"}],
+        }
 
     def test_installation_steps_keyed_on_id_not_name(self):
         """Step names repeat across upgrades, so the id is the key"""
         from plugins.modules.purefa_info import generate_software_dict
 
-        first, second = Mock(), Mock()
-        first.id, second.id = "a", "b"
-        first.name = second.name = "pre-upgrade check"
-        first.checks = second.checks = []
-        array = self._array(
-            get_software_installation_steps=Mock(
-                status_code=200, items=[first, second]
-            ),
-        )
+        first = self._item(id="a", name="pre-upgrade check", checks=[])
+        second = self._item(id="b", name="pre-upgrade check", checks=[])
+        array = self._array(get_software_installation_steps=[first, second])
 
         out = generate_software_dict(array, "2.2")
 
         assert sorted(out["installation_steps"]) == ["a", "b"]
 
-    def test_a_failed_read_is_not_fatal(self):
+    def test_installation_step_reports_check_status_and_overridable(self):
         from plugins.modules.purefa_info import generate_software_dict
 
-        array = self._array(
-            get_software_versions=Mock(status_code=400, items=[]),
-            get_software_patches_catalog=Mock(status_code=400, items=[]),
-            get_software_installation_steps=Mock(status_code=400, items=[]),
+        step = self._item(
+            id="step-1",
+            name="pre-upgrade check",
+            status="finished",
+            hop_version="6.4.2",
+            installation=self._item(id="install-1", name="Purity//FA_2023-02-23"),
+            checks=[
+                self._item(
+                    name="HostIOCheck",
+                    status="failed",
+                    overridable=True,
+                    details="No I/O to CT1.",
+                ),
+            ],
         )
+        array = self._array(get_software_installation_steps=[step])
 
         out = generate_software_dict(array, "2.56")
 
-        assert out == {"versions": {}, "patches": {}, "installation_steps": {}}
+        assert out["installation_steps"]["step-1"] == {
+            "name": "pre-upgrade check",
+            "description": None,
+            "details": None,
+            "status": "finished",
+            "hop_version": "6.4.2",
+            "installation": "Purity//FA_2023-02-23",
+            "installation_id": "install-1",
+            "start_time": None,
+            "end_time": None,
+            "checks": [
+                {
+                    "name": "HostIOCheck",
+                    "status": "failed",
+                    "overridable": True,
+                    "details": "No I/O to CT1.",
+                }
+            ],
+        }
+
+    def test_a_failed_read_is_not_fatal(self):
+        from plugins.modules.purefa_info import generate_software_dict
+
+        array = Mock()
+        for method in self.METHODS:
+            getattr(array, method).return_value = Mock(status_code=400, items=[])
+
+        out = generate_software_dict(array, "2.56")
+
+        assert out == self.EMPTY
+        for method in self.METHODS:
+            getattr(array, method).assert_called_once()
 
 
 class TestGenerateSupportDict:

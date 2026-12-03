@@ -1,0 +1,4 @@
+minor_changes:
+  - "purefa_info - the ``software`` subset also reports software packages, bundles, upgrade check tasks and installations, the status and progress of each patch, and the status and ``overridable`` flag of each installation step check."
+bugfixes:
+  - "purefa_info - the ``software`` subset reported only one of the software versions offered to the array, because every version was keyed on the software name. ``versions`` is now keyed on the version."
