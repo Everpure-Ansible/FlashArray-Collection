@@ -7,8 +7,8 @@ argument-spec validator.
 Every other test module puts mocks for pypureclient and ansible into sys.modules,
 and pytest imports every test module before it runs any, so the mocks are in place
 by the time anything here runs. The real packages are imported with the mocks set
-aside for a moment, and a test skips when its package is not installed (CI gets
-ansible-core through pytest-ansible but not py-pure-client).
+aside for a moment, and a test skips when its package is not installed (CI installs
+ansible-core but not py-pure-client).
 """
 
 from __future__ import absolute_import, division, print_function
