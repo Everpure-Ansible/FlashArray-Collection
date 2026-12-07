@@ -1,5 +1,8 @@
 pytest>=7.0.0
 pytest-cov>=4.0.0
 pytest-mock>=3.10.0
-pytest-ansible>=3.0.0
+
+# required by tests/unit/plugins/modules/test_purefa_preset_sdk.py, which runs
+# the real argument-spec validator; its tests skip without it
+ansible-core>=2.16.0
 

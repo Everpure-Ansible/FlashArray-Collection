@@ -1,0 +1,2 @@
+trivial:
+  - tests - the unit tests no longer need pytest-ansible, which has reached end of life.
