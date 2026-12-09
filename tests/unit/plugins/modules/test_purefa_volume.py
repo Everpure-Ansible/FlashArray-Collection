@@ -7805,3 +7805,45 @@ class TestUnreadableSizeFailsBeforeAnyRequest:
 
         assert mock_parse_size.call_args[0][:2] == (module, "size")
         mock_get_array.assert_not_called()
+
+
+class TestAddToPgsCheckMode:
+    """add_to_pgs on an existing volume writes nothing in check mode"""
+
+    @patch("plugins.modules.purefa_volume._volfact")
+    @patch("plugins.modules.purefa_volume.check_response")
+    @patch("plugins.modules.purefa_volume.LooseVersion")
+    def test_update_volume_add_to_pgs_check_mode(
+        self, mock_lv, mock_check_response, mock_volfact
+    ):
+        mock_lv.side_effect = float
+        mock_volfact.return_value = {}
+
+        mock_module = Mock()
+        mock_module.check_mode = True
+        mock_module.params = {
+            "name": "test-vol",
+            "size": None,
+            "bw_qos": None,
+            "iops_qos": None,
+            "pgroup": None,
+            "add_to_pgs": ["pg1", "pg2"],
+            "promotion_state": None,
+            "priority_operator": None,
+            "priority_value": None,
+            "context": "",
+        }
+        mock_vol = Mock()
+        mock_vol.provisioned = 1073741824
+        mock_vol.qos = Mock()
+        mock_vol.qos.bandwidth_limit = 549755813888
+        mock_vol.qos.iops_limit = 100000000
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.38"
+        mock_array.get_volumes.return_value = Mock(status_code=200, items=[mock_vol])
+        mock_array.get_protection_groups_volumes.return_value = Mock(items=[])
+
+        update_volume(mock_module, mock_array)
+
+        mock_array.post_volumes_protection_groups.assert_not_called()
+        assert mock_module.exit_json.call_args[1]["changed"] is True

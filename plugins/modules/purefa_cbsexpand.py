@@ -105,12 +105,25 @@ def update_capacity(module, array):
             msg="Selected capacity is not available. "
             "Run this module with `state: show` to get available capacity points."
         )
-    expanded = array.patch_arrays_cloud_capacity(
-        capacity=flasharray.CloudCapacityStatus(
-            requested_capacity=module.params["capacity"]
-        )
+    wanted = module.params["capacity"]
+    res = array.get_arrays_cloud_capacity()
+    capacity = None
+    if getattr(res, "status_code", None) == 200:
+        capacity = (list(res.items) or [None])[0]
+    status = getattr(capacity, "status", None)
+    # Already at the capacity, or already expanding to it
+    settled = (
+        status == "idle" and getattr(capacity, "current_capacity", None) == wanted
+    ) or (
+        status == "expanding"
+        and getattr(capacity, "requested_capacity", None) == wanted
     )
-    check_response(expanded, module, "Expansion request")
+    if not settled and not module.check_mode:
+        expanded = array.patch_arrays_cloud_capacity(
+            capacity=flasharray.CloudCapacityStatus(requested_capacity=wanted)
+        )
+        check_response(expanded, module, "Expansion request")
+    module.exit_json(changed=not settled)
 
 
 def main():

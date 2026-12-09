@@ -1385,3 +1385,77 @@ class TestRetentionFieldsTheArrayLeavesOut:
         assert _current_retention(
             self._retention(days=3, per_day=2, all_for_sec=60)
         ) == (3, 2, 60)
+
+
+SNAPSHOT_CHANGES = [
+    {"snap_frequency": 7200},
+    {"enabled": False},
+    {"days": 3},
+]
+REPLICATION_CHANGES = [
+    {"replicate_frequency": 7200},
+    {"enabled": False},
+    {"blackout_start": "2AM", "blackout_end": "5AM"},
+    {"target_days": 3},
+]
+
+
+class TestUpdateScheduleCheckMode:
+    """state=present writes nothing in check mode, at each of its PATCH sites"""
+
+    def _run(self, schedule, change, check_mode):
+        import pytest
+
+        params = {
+            "name": "test-pg",
+            "schedule": schedule,
+            "context": "",
+            "enabled": None,
+            "snap_frequency": None,
+            "snap_at": None,
+            "days": None,
+            "per_day": None,
+            "all_for": None,
+            "replicate_frequency": None,
+            "replicate_at": None,
+            "target_days": None,
+            "target_per_day": None,
+            "target_all_for": None,
+            "blackout_start": None,
+            "blackout_end": None,
+        }
+        params.update(change)
+        mock_module = Mock()
+        mock_module.check_mode = check_mode
+        mock_module.params = params
+        with patch(
+            "plugins.modules.purefa_pgsched.get_with_context"
+        ) as mock_get_with_context, patch(
+            "plugins.modules.purefa_pgsched.check_response"
+        ):
+            mock_get_with_context.return_value = Mock(
+                status_code=200, items=[create_mock_protection_group()]
+            )
+            update_schedule(mock_module, Mock(), None, None)
+        calls = [call[0][1] for call in mock_get_with_context.call_args_list]
+        mock_module.exit_json.assert_called_once_with(changed=True)
+        return calls
+
+    def test_snapshot_sites_in_check_mode(self):
+        for change in SNAPSHOT_CHANGES:
+            assert self._run("snapshot", change, True) == ["get_protection_groups"]
+
+    def test_replication_sites_in_check_mode(self):
+        for change in REPLICATION_CHANGES:
+            assert self._run("replication", change, True) == ["get_protection_groups"]
+
+    def test_the_same_changes_are_written_outside_check_mode(self):
+        for schedule, changes in (
+            ("snapshot", SNAPSHOT_CHANGES),
+            ("replication", REPLICATION_CHANGES),
+        ):
+            for change in changes:
+                assert self._run(schedule, change, False) == [
+                    "get_protection_groups",
+                    "patch_protection_groups",
+                ]

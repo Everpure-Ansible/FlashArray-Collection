@@ -115,6 +115,7 @@ class TestUpdateCapacity:
         from plugins.modules.purefa_cbsexpand import update_capacity
 
         mock_module = Mock()
+        mock_module.check_mode = False
         mock_module.params = {"capacity": 2048}
         mock_array = Mock()
         mock_step1 = Mock()
@@ -130,6 +131,7 @@ class TestUpdateCapacity:
 
         mock_array.patch_arrays_cloud_capacity.assert_called_once()
         mock_check_response.assert_called()
+        mock_module.exit_json.assert_called_once_with(changed=True)
 
     def test_update_capacity_invalid_fails(self):
         """Test update_capacity fails when capacity not available"""
@@ -177,3 +179,55 @@ class TestMainSdkMissing:
         mock_module.fail_json.assert_called_once_with(
             msg="py-pure-client sdk is required for this module"
         )
+
+
+class TestUpdateCapacityCheckMode:
+    """The expansion is not started in check mode, nor when it is already there"""
+
+    def _run(self, check_mode, current, requested, status):
+        from plugins.modules.purefa_cbsexpand import update_capacity
+
+        mock_module = Mock()
+        mock_module.check_mode = check_mode
+        mock_module.params = {"capacity": 2048}
+        mock_array = Mock()
+        mock_array.get_arrays_cloud_capacity_supported_steps.return_value = Mock(
+            items=[Mock(supported_capacity=1024), Mock(supported_capacity=2048)]
+        )
+        mock_array.get_arrays_cloud_capacity.return_value = Mock(
+            status_code=200,
+            items=[
+                Mock(
+                    current_capacity=current,
+                    requested_capacity=requested,
+                    status=status,
+                )
+            ],
+        )
+        with patch("plugins.modules.purefa_cbsexpand.check_response"):
+            update_capacity(mock_module, mock_array)
+        return mock_module, mock_array
+
+    def test_check_mode_sends_no_patch(self):
+        module, array = self._run(True, 1024, 1024, "idle")
+
+        array.patch_arrays_cloud_capacity.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_already_at_the_capacity(self):
+        module, array = self._run(False, 2048, 2048, "idle")
+
+        array.patch_arrays_cloud_capacity.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_already_expanding_to_the_capacity(self):
+        module, array = self._run(False, 1024, 2048, "expanding")
+
+        array.patch_arrays_cloud_capacity.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_failed_expansion_is_requested_again(self):
+        module, array = self._run(False, 1024, 2048, "failed")
+
+        array.patch_arrays_cloud_capacity.assert_called_once()
+        module.exit_json.assert_called_once_with(changed=True)
