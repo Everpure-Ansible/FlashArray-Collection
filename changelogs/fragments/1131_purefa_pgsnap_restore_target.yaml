@@ -1,0 +1,2 @@
+bugfixes:
+  - "purefa_pgsnap - ``state=copy`` without ``target`` on a protection group in a pod restores the member volume in that pod; before, it made an array-level volume and left the member unchanged. Without ``overwrite`` the restore now fails because the volume exists; give ``target`` to copy to a new volume."

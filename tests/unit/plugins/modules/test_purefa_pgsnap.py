@@ -2961,3 +2961,97 @@ class TestLatestSuffix:
 
         with pytest.raises(SystemExit):
             _latest_suffix(module, Mock())
+
+
+class TestRestoreTargetInPod:
+    """A restore without target writes to the member of the pod group"""
+
+    def _main(self, name, target=None):
+        import pytest
+        from plugins.modules.purefa_pgsnap import main
+
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = {
+            "name": name,
+            "suffix": "snap1",
+            "restore": "vol1",
+            "target": target,
+            "state": "copy",
+            "overwrite": True,
+            "offload": None,
+            "add_to_pgs": None,
+            "with_default_protection": False,
+            "eradicate": False,
+            "context": "",
+        }
+        with patch(
+            "plugins.modules.purefa_pgsnap.AnsibleModule"
+        ) as ansible_module, patch("plugins.modules.purefa_pgsnap.get_array"), patch(
+            "plugins.modules.purefa_pgsnap.restore_pgsnapvolume",
+            side_effect=SystemExit(0),
+        ), patch(
+            "plugins.modules.purefa_pgsnap.get_pgroup", return_value=True
+        ), patch(
+            "plugins.modules.purefa_pgsnap.get_pgsnapshot",
+            return_value=Mock(destroyed=False),
+        ), patch(
+            "plugins.modules.purefa_pgsnap.get_rpgsnapshot", return_value=True
+        ), patch(
+            "plugins.modules.purefa_pgsnap.LooseVersion", side_effect=float
+        ):
+            ansible_module.return_value = mock_module
+            with pytest.raises(SystemExit):
+                main()
+        return mock_module.params["target"]
+
+    def test_pod_group_defaults_to_the_member(self):
+        assert self._main("pod1::pg1") == "pod1::vol1"
+
+    def test_realm_pod_group_defaults_to_the_member(self):
+        assert self._main("realm1::pod1::pg1") == "realm1::pod1::vol1"
+
+    def test_array_group_keeps_the_bare_name(self):
+        assert self._main("pg1") == "vol1"
+
+    def test_remote_group_keeps_the_bare_name(self):
+        assert self._main("arrayb:pg1") == "vol1"
+
+    def test_a_given_target_is_kept(self):
+        assert self._main("pod1::pg1", target="copy1") == "copy1"
+
+
+class TestRestorePodNames:
+    """The stretched-pod check reads the whole pod name, realm included"""
+
+    @patch("plugins.modules.purefa_pgsnap.check_response")
+    @patch("plugins.modules.purefa_pgsnap.post_with_context")
+    @patch("plugins.modules.purefa_pgsnap.get_with_context")
+    @patch("plugins.modules.purefa_pgsnap.get_pgroupvolume", return_value=True)
+    @patch("plugins.modules.purefa_pgsnap.LooseVersion", side_effect=float)
+    def test_target_in_another_realm_pod(
+        self, mock_lv, mock_member, mock_get, mock_post, mock_check
+    ):
+        from plugins.modules.purefa_pgsnap import restore_pgsnapvolume
+
+        mock_module = Mock()
+        mock_module.check_mode = True
+        mock_module.params = {
+            "name": "pod1::pg1",
+            "suffix": "snap1",
+            "restore": "vol1",
+            "target": "realm1::pod2::vol1",
+            "overwrite": False,
+            "add_to_pgs": None,
+            "with_default_protection": False,
+            "context": "",
+        }
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.38"
+        mock_get.return_value = Mock(items=[Mock(array_count=1)])
+
+        restore_pgsnapvolume(mock_module, mock_array)
+
+        assert mock_get.call_args[1]["names"] == ["realm1::pod2"]
+        mock_post.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=True)

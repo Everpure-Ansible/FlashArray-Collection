@@ -70,7 +70,9 @@ options:
   target:
     description:
     - Volume to restore a specified volume to.
-    - If not supplied this will default to the volume defined in I(restore)
+    - If not supplied this will default to the volume defined in I(restore),
+      in the pod of the protection group when it has one. Restoring over
+      that volume needs I(overwrite).
     - Name of new snapshot suffix if renaming a snapshot
     - When I(restore=all), this specifies the target protection group name.
       If not supplied, defaults to the source protection group name.
@@ -564,6 +566,11 @@ def _latest_suffix(module, array):
     return sorted(snapshots, key=created)[-1].suffix
 
 
+def _pod_prefix(name):
+    """The pod or realm pod part of a name, with its separator"""
+    return name[: name.rfind("::") + 2] if "::" in name else ""
+
+
 def restore_pgsnapvolume(module, array):
     """Restore a Protection Group Snapshot Volume"""
     api_version = array.get_rest_version()
@@ -592,11 +599,8 @@ def restore_pgsnapvolume(module, array):
         + module.params["restore"]
     )
     if "::" in module.params["target"]:
-        target_pod_name = module.params["target"].split(":")[0]
-        if "::" in module.params["name"]:
-            source_pod_name = module.params["name"].split(":")[0]
-        else:
-            source_pod_name = ""
+        target_pod_name = _pod_prefix(module.params["target"])[:-2]
+        source_pod_name = _pod_prefix(module.params["name"])[:-2]
         if source_pod_name != target_pod_name:
             if (
                 list(
@@ -934,14 +938,17 @@ def main():
                     )
                 )
 
-    # For single volume restore, default target to restore volume name
+    # For single volume restore, default target to the restored volume itself:
+    # the member of the protection group, in the group's pod or realm pod
     # For restore=all, target defaults to source pgroup name (handled in function)
     if (
         not module.params["target"]
         and module.params["restore"]
         and module.params["restore"] != "all"
     ):
-        module.params["target"] = module.params["restore"]
+        module.params["target"] = (
+            _pod_prefix(module.params["name"]) + module.params["restore"]
+        )
 
     if state == "rename" and module.params["target"] is not None:
         if not pattern.match(module.params["target"]):
