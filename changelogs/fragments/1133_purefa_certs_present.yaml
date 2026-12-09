@@ -1,0 +1,4 @@
+bugfixes:
+  - "purefa_certs - ``state=present`` on an existing certificate no longer fails with \"Invalid combination of parameters specified\"; only the fields that change are sent, a change of ``days`` is detected, and an unchanged certificate reports no change."
+  - "purefa_certs - ``generate=true`` on an existing certificate keeps its common name, key size and validity period unless they are given; before, they fell back to the array name, 2048 bits and 3650 days. The defaults still apply when a certificate is created."
+  - "purefa_certs - a ``key_size`` that differs from the certificate's without ``generate=true`` fails with a message, and an external certificate is refused with a message."

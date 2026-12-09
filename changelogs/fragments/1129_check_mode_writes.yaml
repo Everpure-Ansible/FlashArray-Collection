@@ -1,0 +1,8 @@
+bugfixes:
+  - "purefa_pgsched - check mode no longer changes the schedule on the array."
+  - "purefa_policy - check mode no longer changes a quota rule named by ``rule_name``."
+  - "purefa_volume - check mode no longer adds an existing volume to the protection groups in ``add_to_pgs``."
+  - "purefa_fleet - a fleet key is created only when a member is about to join, and never in check mode; before, every run made a new key, which invalidates the earlier ones."
+  - "purefa_ntp - check mode no longer writes ``ntp_key``, and a key given together with new servers is applied in the same run."
+  - "purefa_ntp - a task that gives only ``ntp_key`` leaves the server list alone instead of setting it to the default pool; give ``ntp_servers`` to change the servers."
+  - "purefa_cbsexpand - check mode no longer requests the expansion, and a capacity the array already has or is expanding to reports no change."
