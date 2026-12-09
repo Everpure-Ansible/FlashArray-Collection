@@ -5048,3 +5048,148 @@ class TestRefusedReadsLeaveSubsetsOut:
             "protection_groups": 0,
             "pods": 1,
         }
+
+
+ANTIVIRUS = {
+    "antivirus_policy_evaluation_usec_per_read_op": 1,
+    "antivirus_queue_usec_per_read_op": 2,
+    "antivirus_scan_usec_per_read_op": 3,
+    "antivirus_usec_per_read_op": 6,
+}
+
+
+def _host(**fields):
+    host = Mock(spec=["name", "host_group", "chap", "preferred_arrays", "is_local"])
+    host.name = "host1"
+    host.host_group = None
+    host.chap = Mock(spec=[])
+    host.preferred_arrays = []
+    host.is_local = False
+    for key, value in fields.items():
+        setattr(host, key, value)
+    return host
+
+
+def _host_array(host):
+    array = Mock()
+    array.get_rest_version.return_value = "2.38"
+    array.get_hosts.return_value = Mock(items=[host])
+    array.get_hosts_performance_balance.return_value = Mock(items=[])
+    array.get_ports_initiators.return_value = Mock(items=[])
+    array.get_connections.return_value = Mock(status_code=200, items=[])
+    return array
+
+
+class TestRest260:
+    """The fields and the endpoint that REST 2.60 added"""
+
+    def test_array_performance_reports_antivirus_latency(self):
+        array = Mock()
+        array.get_arrays_performance.return_value = Mock(items=[Mock(**ANTIVIRUS)])
+
+        result = generate_perf_dict(array)
+
+        assert {key: result[key] for key in ANTIVIRUS} == ANTIVIRUS
+
+    def test_antivirus_latency_is_none_where_the_array_does_not_report_it(self):
+        array = Mock()
+        array.get_arrays_performance.return_value = Mock(
+            items=[Mock(spec=["reads_per_sec"], reads_per_sec=5)]
+        )
+
+        result = generate_perf_dict(array)
+
+        assert result["reads_per_sec"] == 5
+        assert {key: result[key] for key in ANTIVIRUS} == dict.fromkeys(ANTIVIRUS)
+
+    def test_pod_performance_reports_antivirus_latency(self):
+        array = Mock()
+        array.get_rest_version.return_value = "2.38"
+        pod = Mock(failover_preferences=[], arrays=[])
+        pod.name = "pod1"
+        perf = Mock(**ANTIVIRUS)
+        perf.name = "pod1"
+        array.get_pods.return_value = Mock(items=[pod])
+        array.get_pods_performance.return_value = Mock(items=[perf])
+
+        result = generate_pods_dict(array, performance=True)
+
+        performance = result["pod1"]["performance"]
+        assert {key: performance[key] for key in ANTIVIRUS} == ANTIVIRUS
+
+    @patch("plugins.modules.purefa_info.LooseVersion", side_effect=LooseVersion)
+    def test_directory_performance_reports_antivirus_latency(self, mock_lv):
+        array = Mock()
+        array.get_rest_version.return_value = "2.38"
+        filesystem = Mock(destroyed=False)
+        filesystem.name = "fs1"
+        directory = Mock(directory_name="dir1", destroyed=False)
+        directory.name = "fs1:dir1"
+        array.get_file_systems.return_value = Mock(items=[filesystem])
+        array.get_directories.return_value = Mock(status_code=200, items=[directory])
+        array.get_directories_policies.return_value = Mock(status_code=200, items=[])
+        array.get_directory_exports.return_value = Mock(status_code=200, items=[])
+        array.get_directories_performance.return_value = Mock(
+            status_code=200, items=[Mock(**ANTIVIRUS)]
+        )
+
+        result = generate_filesystems_dict(array, performance=True)
+
+        performance = result["fs1"]["directories"]["dir1"]["performance"]
+        assert {key: performance[key] for key in ANTIVIRUS} == ANTIVIRUS
+        array.get_directories_performance.assert_called_once_with(names=["fs1:dir1"])
+
+    def test_host_reports_nvme_stretch(self):
+        array = _host_array(_host(nvme_stretch="allow-only-with-fleet"))
+
+        result = generate_host_dict(array, performance=False)
+
+        assert result["host1"]["nvme_stretch"] == "allow-only-with-fleet"
+
+    def test_host_nvme_stretch_is_none_where_the_array_does_not_report_it(self):
+        array = _host_array(_host())
+
+        result = generate_host_dict(array, performance=False)
+
+        assert result["host1"]["nvme_stretch"] is None
+
+    @patch("plugins.modules.purefa_info.LooseVersion", side_effect=LooseVersion)
+    def test_config_reports_the_nvme_configuration(self, mock_lv):
+        module, array = _config_array()
+        array.get_rest_version.return_value = "2.60"
+        stretch = Mock(status="enabling", status_details="Synchronizing")
+        array.get_arrays_nvme_config.return_value = Mock(
+            status_code=200,
+            items=[Mock(nvme_stretch_allow_only_with_fleet=stretch)],
+        )
+
+        result = generate_config_dict(module, array)
+
+        assert result["nvme"] == {
+            "stretch_allow_only_with_fleet": {
+                "status": "enabling",
+                "status_details": "Synchronizing",
+            }
+        }
+
+    @patch("plugins.modules.purefa_info.LooseVersion", side_effect=LooseVersion)
+    def test_config_has_no_nvme_configuration_before_rest_2_60(self, mock_lv):
+        module, array = _config_array()
+        array.get_rest_version.return_value = "2.59"
+
+        result = generate_config_dict(module, array)
+
+        assert "nvme" not in result
+        array.get_arrays_nvme_config.assert_not_called()
+
+    @patch("plugins.modules.purefa_info.LooseVersion", side_effect=LooseVersion)
+    def test_config_leaves_out_an_nvme_configuration_the_array_refuses(self, mock_lv):
+        module, array = _config_array()
+        array.get_rest_version.return_value = "2.60"
+        array.get_arrays_nvme_config.return_value = Mock(
+            status_code=403, spec=["status_code"]
+        )
+
+        result = generate_config_dict(module, array)
+
+        assert "nvme" not in result

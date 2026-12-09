@@ -157,6 +157,14 @@ SERVER_API_VERSION = "2.44"
 REPL_LAG_API_VERSION = "2.2"
 PGROUP_REPL_PERF_API_VERSION = "2.1"
 SNAP_TRANSFER_API_VERSION = "2.0"
+NVME_CONFIG_API_VERSION = "2.60"
+# Read latency added by antivirus scanning, reported from REST 2.60
+ANTIVIRUS_PERF_FIELDS = (
+    "antivirus_policy_evaluation_usec_per_read_op",
+    "antivirus_queue_usec_per_read_op",
+    "antivirus_scan_usec_per_read_op",
+    "antivirus_usec_per_read_op",
+)
 
 
 def _is_cbs(array):
@@ -460,6 +468,11 @@ def generate_default_dict(array):
     return default_info
 
 
+def _antivirus_perf(perf):
+    """Antivirus read latency of a performance record, None where not reported"""
+    return {field: getattr(perf, field, None) for field in ANTIVIRUS_PERF_FIELDS}
+
+
 def generate_perf_dict(array):
     perf_data = list(array.get_arrays_performance().items)[0]
     perf_info = {
@@ -518,6 +531,7 @@ def generate_perf_dict(array):
         "output_per_sec": 0,
         "queue_depth": 0,
     }
+    perf_info.update(_antivirus_perf(perf_data))
     return perf_info
 
 
@@ -736,6 +750,17 @@ def generate_config_dict(module, array):
         config_info["global_admin"]["lockout_duration"] = int(
             config_info["global_admin"]["lockout_duration"] / 1000
         )
+    if LooseVersion(NVME_CONFIG_API_VERSION) <= LooseVersion(api_version):
+        res = array.get_arrays_nvme_config()
+        if getattr(res, "status_code", None) == 200:
+            nvme_config = (_items(res) or [None])[0]
+            stretch = getattr(nvme_config, "nvme_stretch_allow_only_with_fleet", None)
+            config_info["nvme"] = {
+                "stretch_allow_only_with_fleet": {
+                    "status": getattr(stretch, "status", None),
+                    "status_details": getattr(stretch, "status_details", None),
+                }
+            }
     return config_info
 
 
@@ -855,6 +880,9 @@ def generate_filesystems_dict(array, performance):
                     ),
                     "writes_per_sec": getattr(perf_stats, "writes_per_sec", None),
                 }
+                files_info[fs_name]["directories"][d_name]["performance"].update(
+                    _antivirus_perf(perf_stats)
+                )
     return files_info
 
 
@@ -2239,6 +2267,7 @@ def generate_host_dict(array, performance):
             "iqn": getattr(host, "iqns", None),
             "wwn": getattr(host, "wwns", None),
             "personality": getattr(host, "personality", None),
+            "nvme_stretch": getattr(host, "nvme_stretch", None),
             "host_user": getattr(host.chap, "host_user", None),
             "target_user": getattr(host.chap, "target_user", None),
             "target_port": [],
@@ -2829,6 +2858,7 @@ def generate_pods_dict(array, performance):
                     "write_bytes_per_sec": getattr(perf, "write_bytes_per_sec", None),
                     "writes_per_sec": getattr(perf, "writes_per_sec", None),
                 }
+                pods_info[perf.name]["performance"].update(_antivirus_perf(perf))
     return pods_info
 
 
