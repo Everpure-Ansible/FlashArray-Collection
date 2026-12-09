@@ -43,6 +43,7 @@ action_groups:
     - purefa_network
     - purefa_network_access_policy
     - purefa_ntp
+    - purefa_nvme
     - purefa_offload
     - purefa_pg
     - purefa_pgsched
