@@ -1,0 +1,2 @@
+minor_changes:
+  - "purefa_host - added the ``nvme_stretch`` (REST 2.52) and ``allow_disconnect`` (REST 2.60) options."
