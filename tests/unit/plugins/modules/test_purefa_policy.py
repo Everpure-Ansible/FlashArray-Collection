@@ -4606,6 +4606,7 @@ def _nfs_policy():
     mock_policy.enabled = True
     mock_policy.user_mapping_enabled = True
     mock_policy.nfs_version = ["nfsv4"]
+    mock_policy.security = ["krb5"]
     return mock_policy
 
 
@@ -4755,8 +4756,6 @@ class TestNfsClientRuleUpdates:
             access="root-squash",
             anongid="65534",
             anonuid="65534",
-            nfs_version=["nfsv4"],
-            security=["krb5"],
         )
         mock_module.exit_json.assert_called_once_with(changed=True)
 
@@ -5518,3 +5517,328 @@ class TestQuotaRuleCheckMode:
 
         mock_patch.assert_not_called()
         mock_module.exit_json.assert_called_once_with(changed=True)
+
+
+class TestNfsPolicyWideOptions:
+    """nfs_version and security are settings of the whole NFS policy"""
+
+    def _update(self, module, rules, check_mode=False):
+        module.check_mode = check_mode
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.38"
+        with patch("plugins.modules.purefa_policy.get_with_context") as mock_get, patch(
+            "plugins.modules.purefa_policy.patch_with_context",
+            return_value=Mock(status_code=200),
+        ) as mock_patch, patch(
+            "plugins.modules.purefa_policy.post_with_context",
+            return_value=Mock(status_code=200),
+        ) as mock_post, patch(
+            "plugins.modules.purefa_policy.PolicyNfsPatch"
+        ) as mock_nfs_patch, patch(
+            "plugins.modules.purefa_policy.PolicyrulenfsclientpostRules"
+        ) as mock_post_rules, patch(
+            "plugins.modules.purefa_policy.check_response"
+        ), patch(
+            "plugins.modules.purefa_policy.LooseVersion", side_effect=LooseVersion
+        ):
+            mock_get.side_effect = _by_method(
+                {
+                    "get_policies_nfs": Mock(status_code=200, items=[_nfs_policy()]),
+                    "get_policies_nfs_client_rules": Mock(status_code=200, items=rules),
+                }
+            )
+            update_policy(module, mock_array, "2.38", True)
+        return mock_patch, mock_post, mock_nfs_patch, mock_post_rules
+
+    def test_security_without_client_is_set_on_the_policy(self):
+        module = _nfs_module(client=None, nfs_version=None, security=["auth_sys"])
+
+        mock_patch, mock_post, mock_nfs_patch, _rules = self._update(
+            module, [_nfs_rule(), _nfs_rule(name="nfs_policy.2", client="10.0.0.2")]
+        )
+
+        mock_nfs_patch.assert_called_once_with(security=["auth_sys"])
+        mock_patch.assert_called_once()
+        assert mock_patch.call_args[0][1] == "patch_policies_nfs"
+        mock_post.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_security_change_in_check_mode(self):
+        module = _nfs_module(client=None, nfs_version=None, security=["auth_sys"])
+
+        mock_patch, _post, _nfs_patch, _rules = self._update(
+            module, [_nfs_rule()], check_mode=True
+        )
+
+        mock_patch.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_same_security_is_no_change(self):
+        module = _nfs_module(client=None, nfs_version=None, security=["krb5"])
+
+        mock_patch, _post, _nfs_patch, _rules = self._update(module, [_nfs_rule()])
+
+        mock_patch.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_security_with_client_is_set_on_the_policy_not_the_rule(self):
+        module = _nfs_module(security=["krb5", "krb5i"])
+
+        mock_patch, mock_post, mock_nfs_patch, _rules = self._update(
+            module, [_nfs_rule(), _nfs_rule(name="nfs_policy.2", client="10.0.0.2")]
+        )
+
+        mock_nfs_patch.assert_called_once_with(security=["krb5", "krb5i"])
+        mock_patch.assert_called_once()
+        assert mock_patch.call_args[0][1] == "patch_policies_nfs"
+        mock_post.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_security_on_a_policy_without_rules_waits_for_the_first_rule(self):
+        module = _nfs_module(client=None, nfs_version=None, security=["auth_sys"])
+
+        mock_patch, mock_post, _nfs_patch, _rules = self._update(module, [])
+
+        mock_patch.assert_not_called()
+        mock_post.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_new_rule_takes_the_version_and_security_of_the_policy(self):
+        module = _nfs_module(client="10.0.0.2", nfs_version=None, security=None)
+
+        mock_patch, mock_post, _nfs_patch, mock_post_rules = self._update(
+            module, [_nfs_rule()]
+        )
+
+        mock_patch.assert_not_called()
+        mock_post.assert_called_once()
+        sent = mock_post_rules.call_args.kwargs
+        assert sent["client"] == "10.0.0.2"
+        assert sent["nfs_version"] == ["nfsv4"]
+        assert sent["security"] == ["krb5"]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_new_rule_with_a_new_security_changes_the_policy_first(self):
+        module = _nfs_module(client="10.0.0.2", nfs_version=None, security=["auth_sys"])
+
+        mock_patch, mock_post, mock_nfs_patch, mock_post_rules = self._update(
+            module, [_nfs_rule()]
+        )
+
+        mock_nfs_patch.assert_called_once_with(security=["auth_sys"])
+        sent = mock_post_rules.call_args.kwargs
+        assert sent["nfs_version"] == ["nfsv4"]
+        assert sent["security"] == ["auth_sys"]
+        mock_post.assert_called_once()
+
+
+class TestCreateNfsPolicySecurityNeedsARule:
+    """At creation the security PATCH is sent only when a rule was created"""
+
+    def _create(self, client):
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = {
+            "name": "nfs_policy1",
+            "policy": "nfs",
+            "enabled": True,
+            "context": "",
+            "client": client,
+            "nfs_access": "root-squash",
+            "nfs_permission": "rw",
+            "anongid": "65534",
+            "anonuid": "65534",
+            "user_mapping": True,
+            "nfs_version": None,
+            "security": ["krb5"],
+        }
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.38"
+        with patch(
+            "plugins.modules.purefa_policy.post_with_context",
+            return_value=Mock(status_code=200),
+        ), patch(
+            "plugins.modules.purefa_policy.patch_with_context",
+            return_value=Mock(status_code=200),
+        ), patch(
+            "plugins.modules.purefa_policy.PolicyNfsPatch"
+        ) as mock_nfs_patch, patch(
+            "plugins.modules.purefa_policy.check_response"
+        ), patch(
+            "plugins.modules.purefa_policy.LooseVersion", side_effect=LooseVersion
+        ):
+            create_policy(mock_module, mock_array, False)
+        sent = [call.kwargs for call in mock_nfs_patch.call_args_list]
+        return mock_module, sent
+
+    def test_no_client_no_security_patch(self):
+        module, sent = self._create(None)
+
+        assert {"security": ["krb5"]} not in sent
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_with_client_security_is_set(self):
+        module, sent = self._create("10.0.0.1")
+
+        assert {"security": ["krb5"]} in sent
+        module.exit_json.assert_called_once_with(changed=True)
+
+
+def _quota_module(**overrides):
+    mock_module = Mock()
+    mock_module.check_mode = False
+    mock_module.params = {
+        "name": "quota_policy",
+        "policy": "quota",
+        "enabled": True,
+        "context": "",
+        "quota_limit": "10G",
+        "quota_enforced": True,
+        "quota_notifications": [],
+        "directory": None,
+        "ignore_usage": False,
+        "rule_name": None,
+    }
+    mock_module.params.update(overrides)
+    return mock_module
+
+
+def _quota_rule(name, limit_gib, enforced=True, notifications="none"):
+    rule = Mock()
+    rule.name = name
+    rule.quota_limit = limit_gib * 1024**3
+    rule.enforced = enforced
+    rule.notifications = notifications
+    return rule
+
+
+class TestQuotaRuleRemoval:
+    """A rule with no notification target is stored as "none"; removal by name"""
+
+    def _delete(self, module, rules):
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.38"
+        with patch(
+            "plugins.modules.purefa_policy.get_with_context",
+            return_value=Mock(status_code=200, items=rules),
+        ), patch(
+            "plugins.modules.purefa_policy.delete_with_context",
+            return_value=Mock(status_code=200),
+        ) as mock_delete, patch(
+            "plugins.modules.purefa_policy.human_to_bytes", return_value=10 * 1024**3
+        ), patch(
+            "plugins.modules.purefa_policy.LooseVersion", side_effect=LooseVersion
+        ):
+            delete_policy(module, mock_array)
+        return mock_delete
+
+    def test_rule_without_notifications_is_removed(self):
+        module = _quota_module()
+
+        mock_delete = self._delete(
+            module, [_quota_rule("r_1", 10), _quota_rule("r_2", 5, enforced=False)]
+        )
+
+        mock_delete.assert_called_once()
+        assert mock_delete.call_args[0][1] == "delete_policies_quota_rules"
+        assert mock_delete.call_args[1]["names"] == ["r_1"]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_rule_with_targets_needs_the_same_targets(self):
+        module = _quota_module()
+
+        mock_delete = self._delete(
+            module, [_quota_rule("r_1", 10, notifications="user")]
+        )
+
+        mock_delete.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_rule_with_targets_is_removed_when_they_are_given(self):
+        module = _quota_module(quota_notifications=["user", "group"])
+
+        mock_delete = self._delete(
+            module, [_quota_rule("r_1", 10, notifications="user,group")]
+        )
+
+        mock_delete.assert_called_once()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_removal_by_rule_name(self):
+        module = _quota_module(quota_limit=None, rule_name="r_2")
+
+        mock_delete = self._delete(
+            module,
+            [
+                _quota_rule("r_1", 10),
+                _quota_rule("r_2", 5, enforced=False, notifications="user"),
+            ],
+        )
+
+        # the named rule only, and never the policy itself
+        mock_delete.assert_called_once()
+        assert mock_delete.call_args[0][1] == "delete_policies_quota_rules"
+        assert mock_delete.call_args[1]["names"] == ["r_2"]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_removal_by_a_rule_name_that_is_gone(self):
+        module = _quota_module(quota_limit=None, rule_name="r_9")
+
+        mock_delete = self._delete(module, [_quota_rule("r_1", 10)])
+
+        mock_delete.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+
+class TestQuotaRuleNotificationsString:
+    """An omitted or empty quota_notifications is stored as none"""
+
+    def _add(self, notifications, rules):
+        module = _quota_module(quota_notifications=notifications)
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.38"
+        policy = Mock()
+        policy.enabled = True
+        with patch("plugins.modules.purefa_policy.get_with_context") as mock_get, patch(
+            "plugins.modules.purefa_policy.post_with_context",
+            return_value=Mock(status_code=200),
+        ) as mock_post, patch(
+            "plugins.modules.purefa_policy.PolicyrulequotapostRules"
+        ) as mock_rules, patch(
+            "plugins.modules.purefa_policy.check_response"
+        ), patch(
+            "plugins.modules.purefa_policy.human_to_bytes", return_value=10 * 1024**3
+        ), patch(
+            "plugins.modules.purefa_policy.LooseVersion", side_effect=LooseVersion
+        ):
+            mock_get.side_effect = _by_method(
+                {
+                    "get_policies_quota": Mock(status_code=200, items=[policy]),
+                    "get_policies_quota_rules": Mock(status_code=200, items=rules),
+                    "get_policies_quota_members": Mock(status_code=200, items=[]),
+                    "get_directories_policies_quota": Mock(status_code=200, items=[]),
+                }
+            )
+            update_policy(module, mock_array, "2.38", False)
+        return module, mock_post, mock_rules
+
+    def test_first_rule_without_targets_is_sent_as_none(self):
+        module, mock_post, mock_rules = self._add([], [])
+
+        mock_post.assert_called_once()
+        assert mock_rules.call_args.kwargs["notifications"] == "none"
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_existing_rule_without_targets_is_matched(self):
+        module, mock_post, _rules = self._add(None, [_quota_rule("r_1", 10)])
+
+        mock_post.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_none_among_targets_means_none(self):
+        module, mock_post, _rules = self._add(
+            ["user", "none"], [_quota_rule("r_1", 10)]
+        )
+
+        mock_post.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)

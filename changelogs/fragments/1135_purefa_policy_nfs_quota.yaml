@@ -1,0 +1,6 @@
+bugfixes:
+  - "purefa_policy - ``security`` of an NFS policy is set on the whole policy, with or without ``client``, as ``nfs_version`` is; before, it was ignored without ``client`` and refused by the array on a policy with more than one rule."
+  - "purefa_policy - a client added to an NFS policy without ``nfs_version`` or ``security`` takes the values of the policy instead of failing because the rules differ."
+  - "purefa_policy - a new NFS policy with ``security`` and no ``client`` no longer fails after the policy is created; the option is applied once the policy has a rule."
+  - "purefa_policy - a quota rule created without ``quota_notifications`` can be removed with ``state=absent`` and ``quota_limit``; before, the task reported no change and left the rule."
+  - "purefa_policy - ``state=absent`` with ``rule_name`` removes that quota rule; before, it deleted the whole quota policy. Leave out ``rule_name``, ``quota_limit`` and ``directory`` to delete the policy."
