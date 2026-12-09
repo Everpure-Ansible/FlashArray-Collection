@@ -1,0 +1,5 @@
+bugfixes:
+  - "purefa_pod - a task that omits ``mediator`` no longer sets an existing pod back to the Pure1 Cloud Mediator; a new pod still gets it by default. Give ``mediator=purestorage`` to move an existing pod back."
+  - "purefa_pod - a mediator change the array refuses is no longer reported as changed."
+  - "purefa_pod - ``promote=true`` on a pod that has an undo-demote pod now fails unless ``undo`` is given; ``undo=true`` promotes from the newest undo-demote pod and ``undo=false`` promotes the pod with its current content."
+  - "purefa_pod - ``promote=true`` with ``undo=true`` on a pod that has no undo-demote pod now fails instead of reporting no change."
