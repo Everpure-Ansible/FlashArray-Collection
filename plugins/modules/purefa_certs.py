@@ -71,7 +71,8 @@ options:
     - This can also be the management IP address of the array or the
       shortname of the current array.
     - Maximum of 64 characters
-    - If not provided this will default to the shortname of the array
+    - If not provided a new certificate gets the shortname of the array, and
+      an existing certificate keeps its common name
   email:
     type: str
     description:
@@ -80,14 +81,16 @@ options:
     type: int
     description:
     - The key size in bits if you generate a new private key
-    default: 2048
+    - A new certificate gets 2048 bits when this is not given. On an
+      existing certificate the key size changes only with I(generate), and
+      a new key keeps the current size when this is not given.
     choices: [ 1024, 2048, 4096 ]
   days:
-    default: 3650
     type: int
     description:
     - The number of valid days for the self-signed certificate being generated
-    - If not specified, the self-signed certificate expires after 3650 days.
+    - If not specified, a new certificate expires after 3650 days and an
+      existing certificate keeps its validity period when it is re-issued.
   generate:
     default: false
     type: bool
@@ -95,8 +98,7 @@ options:
     - Generate a new private key.
     - If not selected, the certificate will use the existing key
     - On an existing self-signed certificate this always regenerates the key
-      and re-issues the certificate with I(days) validity, so a task that
-      sets it is NOT IDEMPOTENT.
+      and re-issues the certificate, so a task that sets it is NOT IDEMPOTENT.
   certificate:
     type: str
     description:
@@ -209,103 +211,95 @@ from ansible_collections.everpure.flasharray.plugins.module_utils.api_helpers im
 MIN_REQUIRED_API_VERSION = "2.4"
 
 
+# Module option and the certificate attribute it sets
+SUBJECT_FIELDS = (
+    ("common_name", "common_name"),
+    ("country", "country"),
+    ("email", "email"),
+    ("locality", "locality"),
+    ("province", "state"),
+    ("organization", "organization"),
+    ("org_unit", "organizational_unit"),
+)
+
+
+def _validity_days(certificate):
+    """Validity period of a certificate in days, None when it is not reported"""
+    valid_from = getattr(certificate, "valid_from", None)
+    valid_to = getattr(certificate, "valid_to", None)
+    if not isinstance(valid_from, int) or not isinstance(valid_to, int):
+        return None
+    return round((valid_to - valid_from) / 86400000)
+
+
 def update_cert(module, array):
     """Update existing SSL Certificate"""
-    changed = False
-    current_cert = list(array.get_certificates(names=[module.params["name"]]).items)[0]
-
-    # Build new values, tracking if any changes are needed
-    new_common_name = getattr(current_cert, "common_name", None)
-    if module.params["common_name"] and module.params["common_name"] != new_common_name:
-        new_common_name = module.params["common_name"]
-        changed = True
-
-    new_country = getattr(current_cert, "country", None)
-    if module.params["country"] and module.params["country"] != new_country:
-        new_country = module.params["country"]
-        changed = True
-
-    new_email = getattr(current_cert, "email", None)
-    if module.params["email"] and module.params["email"] != new_email:
-        new_email = module.params["email"]
-        changed = True
-
-    new_key_size = getattr(current_cert, "key_size", None)
-    if module.params["key_size"] and module.params["key_size"] != new_key_size:
-        new_key_size = module.params["key_size"]
-        changed = True
-
-    new_locality = getattr(current_cert, "locality", None)
-    if module.params["locality"] and module.params["locality"] != new_locality:
-        new_locality = module.params["locality"]
-        changed = True
-
-    new_state = getattr(current_cert, "state", None)
-    if module.params["province"] and module.params["province"] != new_state:
-        new_state = module.params["province"]
-        changed = True
-
-    new_organization = getattr(current_cert, "organization", None)
-    if (
-        module.params["organization"]
-        and module.params["organization"] != new_organization
-    ):
-        new_organization = module.params["organization"]
-        changed = True
-
-    new_organizational_unit = getattr(current_cert, "organizational_unit", None)
-    if (
-        module.params["org_unit"]
-        and module.params["org_unit"] != new_organizational_unit
-    ):
-        new_organizational_unit = module.params["org_unit"]
-        changed = True
-
-    # A key regeneration is always a change, whether or not any subject
-    # field differs; the re-issued certificate takes the requested validity.
-    if module.params["generate"]:
-        changed = True
-
-    if changed:
-        certificate = flasharray.CertificatePost(
-            common_name=new_common_name,
-            country=new_country,
-            email=new_email,
-            key_size=new_key_size,
-            locality=new_locality,
-            organization=new_organization,
-            organizational_unit=new_organizational_unit,
-            state=new_state,
-            days=module.params["days"],
+    name = module.params["name"]
+    current_cert = list(array.get_certificates(names=[name]).items)[0]
+    if getattr(current_cert, "certificate_type", None) == "external":
+        module.fail_json(
+            msg=f"Certificate {name} is an external certificate. It can only "
+            "be replaced, with state import"
         )
-        if not module.check_mode:
-            res = array.patch_certificates(
-                names=[module.params["name"]],
-                certificate=certificate,
-                generate_new_key=module.params["generate"],
-            )
-            check_response(
-                res,
-                module,
-                f"Updating existing SSL certificate {module.params['name']}",
-            )
+    generate = module.params["generate"]
+    current_key_size = getattr(current_cert, "key_size", None)
+    current_days = _validity_days(current_cert)
+
+    fields = {}
+    for option, attribute in SUBJECT_FIELDS:
+        value = module.params[option]
+        if value and value != getattr(current_cert, attribute, None):
+            fields[attribute] = value
+    key_size = module.params.get("key_size")
+    if key_size and key_size != current_key_size and not generate:
+        module.fail_json(
+            msg=f"The key size of certificate {name} is {current_key_size}. It "
+            "changes only with a new key: set generate to true"
+        )
+    days = module.params.get("days")
+    if days is not None and days != current_days:
+        fields["days"] = days
+
+    # A key regeneration is always a change, whether or not any field differs
+    changed = bool(fields) or generate
+    if changed and not module.check_mode:
+        # The array re-issues the certificate on every PATCH. A body without
+        # days gets 3650 days, and a new key without key_size gets 2048 bits,
+        # so the current values are sent to keep them. The array refuses
+        # key_size without a new key.
+        if "days" not in fields and current_days:
+            fields["days"] = current_days
+        if generate:
+            fields["key_size"] = key_size or current_key_size
+        res = array.patch_certificates(
+            names=[name],
+            certificate=flasharray.CertificatePost(
+                **{key: value for key, value in fields.items() if value is not None}
+            ),
+            generate_new_key=generate,
+        )
+        check_response(res, module, f"Updating existing SSL certificate {name}")
 
     module.exit_json(changed=changed)
 
 
 def create_cert(module, array):
+    """Create a self-signed SSL Certificate"""
     changed = True
+    common_name = module.params["common_name"]
+    if not common_name:
+        common_name = list(array.get_arrays().items)[0].name[:64]
     certificate = flasharray.CertificatePost(
-        common_name=module.params["common_name"],
+        common_name=common_name,
         country=module.params["country"],
         email=module.params["email"],
-        key_size=module.params["key_size"],
+        key_size=module.params["key_size"] or 2048,
         locality=module.params["locality"],
         organization=module.params["organization"],
         organizational_unit=module.params["org_unit"],
         state=module.params["province"],
         status="self-signed",
-        days=module.params["days"],
+        days=module.params["days"] or 3650,
     )
     if not module.check_mode:
         res = array.post_certificates(
@@ -472,13 +466,13 @@ def main():
             org_unit=dict(type="str"),
             common_name=dict(type="str"),
             email=dict(type="str"),
-            key_size=dict(type="int", default=2048, choices=[1024, 2048, 4096]),
+            key_size=dict(type="int", choices=[1024, 2048, 4096]),
             certificate=dict(type="str", no_log=True),
             intermeadiate_cert=dict(type="str", no_log=True),
             key=dict(type="str", no_log=True),
             export_file=dict(type="str"),
             passphrase=dict(type="str", no_log=True),
-            days=dict(type="int", default=3650),
+            days=dict(type="int"),
         )
     )
 
@@ -527,9 +521,7 @@ def main():
                 )
             )
     state = module.params["state"]
-    if state in ["present"]:
-        if not module.params["common_name"]:
-            module.params["common_name"] = list(array.get_arrays().items)[0].name
+    if state in ["present"] and module.params["common_name"]:
         module.params["common_name"] = module.params["common_name"][:64]
 
     exists = bool(

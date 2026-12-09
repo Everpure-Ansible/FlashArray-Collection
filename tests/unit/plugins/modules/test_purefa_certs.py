@@ -8,6 +8,8 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import sys
+
+import pytest
 from unittest.mock import Mock, MagicMock, patch
 
 # Mock external dependencies before importing module
@@ -1205,3 +1207,175 @@ class TestSignFailsCleanly:
             create_csr(module, array)
 
         assert mock_check_response.call_args[0][0] is refused
+
+
+DAY_MS = 86400000
+
+
+def _cert_params(**overrides):
+    params = {
+        "name": "test-cert",
+        "common_name": None,
+        "country": None,
+        "email": None,
+        "key_size": None,
+        "locality": None,
+        "organization": None,
+        "org_unit": None,
+        "province": None,
+        "generate": False,
+        "days": None,
+    }
+    params.update(overrides)
+    return params
+
+
+def _current_cert(**overrides):
+    cert = Mock()
+    cert.common_name = "old.example.com"
+    cert.country = "US"
+    cert.email = "old@example.com"
+    cert.key_size = 4096
+    cert.locality = "Old City"
+    cert.organization = "Old Org"
+    cert.organizational_unit = "Old Unit"
+    cert.state = "Old State"
+    cert.certificate_type = "appliance"
+    cert.valid_from = 1700000000000
+    cert.valid_to = 1700000000000 + 730 * DAY_MS
+    for key, value in overrides.items():
+        setattr(cert, key, value)
+    return cert
+
+
+class TestUpdateCertKeepsWhatIsNotGiven:
+    """state present on an existing certificate changes only what is given"""
+
+    def _update(self, cert=None, check_mode=False, **params):
+        mock_module = Mock()
+        mock_module.check_mode = check_mode
+        mock_module.params = _cert_params(**params)
+        mock_module.fail_json.side_effect = SystemExit(1)
+        mock_array = Mock()
+        mock_array.get_certificates.return_value = Mock(items=[cert or _current_cert()])
+        mock_array.patch_certificates.return_value = Mock(status_code=200)
+        with patch("plugins.modules.purefa_certs.flasharray") as mock_flasharray, patch(
+            "plugins.modules.purefa_certs.check_response"
+        ):
+            try:
+                update_cert(mock_module, mock_array)
+            except SystemExit:
+                pass
+        return mock_module, mock_array, mock_flasharray.CertificatePost
+
+    def test_bare_task_is_no_change(self):
+        module, array, _post = self._update()
+
+        array.patch_certificates.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_common_name_change_keeps_key_and_validity(self):
+        module, array, post = self._update(common_name="new.example.com")
+
+        assert post.call_args.kwargs == {"common_name": "new.example.com", "days": 730}
+        assert array.patch_certificates.call_args[1]["generate_new_key"] is False
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_common_name_change_in_check_mode(self):
+        module, array, _post = self._update(
+            common_name="new.example.com", check_mode=True
+        )
+
+        array.patch_certificates.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_days_change_is_detected(self):
+        module, _array, post = self._update(days=365)
+
+        assert post.call_args.kwargs == {"days": 365}
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_same_values_are_no_change(self):
+        module, array, _post = self._update(
+            common_name="old.example.com", key_size=4096, days=730
+        )
+
+        array.patch_certificates.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_key_size_without_generate_fails(self):
+        module, array, _post = self._update(key_size=2048)
+
+        array.patch_certificates.assert_not_called()
+        assert "set generate to true" in module.fail_json.call_args[1]["msg"]
+        module.exit_json.assert_not_called()
+
+    def test_key_size_without_generate_fails_in_check_mode(self):
+        module, _array, _post = self._update(key_size=2048, check_mode=True)
+
+        module.fail_json.assert_called_once()
+        module.exit_json.assert_not_called()
+
+    def test_generate_keeps_the_key_size_and_validity(self):
+        module, array, post = self._update(generate=True)
+
+        assert post.call_args.kwargs == {"days": 730, "key_size": 4096}
+        assert array.patch_certificates.call_args[1]["generate_new_key"] is True
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_generate_with_a_new_key_size(self):
+        _module, _array, post = self._update(generate=True, key_size=2048)
+
+        assert post.call_args.kwargs == {"days": 730, "key_size": 2048}
+
+    def test_external_certificate_is_refused(self):
+        module, array, _post = self._update(
+            cert=_current_cert(certificate_type="external"),
+            common_name="new.example.com",
+        )
+
+        array.patch_certificates.assert_not_called()
+        assert "external certificate" in module.fail_json.call_args[1]["msg"]
+
+
+class TestCreateCertDefaults:
+    """A new certificate gets the array name, 2048 bits and 3650 days"""
+
+    @patch("plugins.modules.purefa_certs.check_response")
+    @patch("plugins.modules.purefa_certs.flasharray")
+    def test_defaults_applied_on_create(self, mock_flasharray, _mock_check_response):
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = _cert_params(name="new-cert")
+        mock_array = Mock()
+        array_item = Mock()
+        array_item.name = "array-one"
+        mock_array.get_arrays.return_value = Mock(items=[array_item])
+        mock_array.post_certificates.return_value = Mock(status_code=200)
+
+        create_cert(mock_module, mock_array)
+
+        sent = mock_flasharray.CertificatePost.call_args.kwargs
+        assert sent["common_name"] == "array-one"
+        assert sent["key_size"] == 2048
+        assert sent["days"] == 3650
+        mock_module.exit_json.assert_called_once_with(changed=True)
+
+    @patch("plugins.modules.purefa_certs.check_response")
+    @patch("plugins.modules.purefa_certs.flasharray")
+    def test_given_values_are_sent(self, mock_flasharray, _mock_check_response):
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = _cert_params(
+            name="new-cert", common_name="given.example.com", key_size=4096, days=30
+        )
+        mock_array = Mock()
+        mock_array.post_certificates.return_value = Mock(status_code=200)
+
+        create_cert(mock_module, mock_array)
+
+        sent = mock_flasharray.CertificatePost.call_args.kwargs
+        assert sent["common_name"] == "given.example.com"
+        assert sent["key_size"] == 4096
+        assert sent["days"] == 30
+        mock_array.get_arrays.assert_not_called()
