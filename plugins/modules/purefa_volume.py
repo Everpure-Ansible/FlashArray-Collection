@@ -122,6 +122,7 @@ options:
     - Value to rename the specified volume to.
     - Rename only applies to the container the current volumes is in.
     - There is no requirement to specify the pod or vgroup name as this is implied.
+      A name given with another pod or volume group is refused, use I(move) for that.
     type: str
   pgroup:
     description:
@@ -367,6 +368,7 @@ from ansible_collections.everpure.flasharray.plugins.module_utils.common import 
     human_to_bytes,
     human_to_real,
     parse_size,
+    rename_target,
 )
 from ansible_collections.everpure.flasharray.plugins.module_utils.version import (
     LooseVersion,
@@ -925,22 +927,12 @@ def create_multi_volume(module, array, single=False):
                             module.fail_json(
                                 msg="Protection Group {0} does not exist".format(pgs)
                             )
-                    res = array.post_volumes(
-                        names=names,
-                        volume=vols,
-                        with_default_protection=module.params[
-                            "with_default_protection"
-                        ],
-                    )
-                else:
-                    res = array.post_volumes(
-                        names=names,
-                        volume=vols,
-                        with_default_protection=module.params[
-                            "with_default_protection"
-                        ],
-                        add_to_protection_groups=add_to_pgs,
-                    )
+                res = array.post_volumes(
+                    names=names,
+                    volume=vols,
+                    with_default_protection=module.params["with_default_protection"],
+                    add_to_protection_groups=add_to_pgs,
+                )
         else:
             # Initialize res
             res = {}
@@ -1344,18 +1336,8 @@ def update_volume(module, array):
 def rename_volume(module, array, source_exists=True):
     """Rename volume within a container, ie pod, vgroup or local array"""
     changed = False
-    pod_name = ""
-    vgroup_name = ""
     target_exists = False
-    api_version = array.get_rest_version()
-    if "::" in module.params["name"]:
-        pod_name = "::".join(module.params["name"].split("::")[:-1])
-        target_name = pod_name + "::" + module.params["rename"]
-    elif "/" in module.params["name"]:
-        vgroup_name = module.params["name"].split("/")[0]
-        target_name = vgroup_name + "/" + module.params["rename"]
-    else:
-        target_name = module.params["rename"]
+    target_name = rename_target(module, module.params["name"], module.params["rename"])
     target_exists = bool(
         get_with_context(
             array, "get_volumes", CONTEXT_API_VERSION, module, names=[target_name]
@@ -1385,12 +1367,12 @@ def rename_volume(module, array, source_exists=True):
                 CONTEXT_API_VERSION,
                 module,
                 names=[module.params["name"]],
-                volume=VolumePatch(name=module.params["rename"]),
+                volume=VolumePatch(name=target_name),
             )
             check_response(
                 res,
                 module,
-                f"Rename volume {module.params['name']} to {module.params['rename']}",
+                f"Rename volume {module.params['name']} to {target_name}",
             )
 
     module.exit_json(changed=changed, volume=_volfact(module, array, target_name))

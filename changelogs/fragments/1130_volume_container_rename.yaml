@@ -1,0 +1,5 @@
+bugfixes:
+  - "purefa_volume - renaming a volume in a pod, realm pod or volume group no longer fails; ``rename`` is the new name inside the same container, and a name in another container fails because a rename cannot move a volume."
+  - "purefa_volume - ``add_to_pgs`` is no longer dropped when volumes are created in a pod with ``count``."
+  - "purefa_vg - renaming a volume group in a pod no longer fails, and a rename onto an existing volume group fails with a message."
+  - "purefa_endpoint - renaming a protocol endpoint in a pod or volume group no longer fails or is refused."

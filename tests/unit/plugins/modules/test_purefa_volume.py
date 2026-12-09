@@ -98,6 +98,20 @@ from plugins.modules.purefa_volume import (
     pg_exists,
 )
 
+# module_utils.common is mocked for the module under test, so the real
+# rename_target is put back: the rename tests depend on the names it builds.
+for _name in (
+    "ansible.module_utils.common",
+    "ansible.module_utils.common.process",
+    "ansible.module_utils.facts",
+    "ansible.module_utils.facts.utils",
+):
+    sys.modules.setdefault(_name, MagicMock())
+from plugins.module_utils.common import rename_target as _real_rename_target
+import plugins.modules.purefa_volume as _module_under_test
+
+_module_under_test.rename_target = _real_rename_target
+
 
 class TestCreateNguid:
     """Test cases for _create_nguid helper function"""
@@ -7847,3 +7861,130 @@ class TestAddToPgsCheckMode:
 
         mock_array.post_volumes_protection_groups.assert_not_called()
         assert mock_module.exit_json.call_args[1]["changed"] is True
+
+
+class TestRenameVolumeInContainer:
+    """A volume keeps its pod, realm or volume group when it is renamed"""
+
+    def _rename(self, name, rename):
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = {"name": name, "rename": rename, "context": ""}
+        mock_module.fail_json.side_effect = SystemExit(1)
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.38"
+        mock_array.get_volumes.return_value = Mock(status_code=404)
+        mock_array.patch_volumes.return_value = Mock(status_code=200)
+        with patch("plugins.modules.purefa_volume._volfact", return_value={}), patch(
+            "plugins.modules.purefa_volume.check_response"
+        ), patch(
+            "plugins.modules.purefa_volume.LooseVersion", side_effect=LooseVersion
+        ), patch(
+            "plugins.modules.purefa_volume.VolumePatch"
+        ) as volume_patch:
+            try:
+                rename_volume(mock_module, mock_array)
+            except SystemExit:
+                pass
+        return mock_module, mock_array, volume_patch
+
+    def test_pod_member(self):
+        module, array, volume_patch = self._rename("pod1::vol1", "vol2")
+
+        # The collision check and the PATCH carry the pod
+        assert array.get_volumes.call_args[1]["names"] == ["pod1::vol2"]
+        volume_patch.assert_called_once_with(name="pod1::vol2")
+        assert array.patch_volumes.call_args[1]["names"] == ["pod1::vol1"]
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_realm_pod_member(self):
+        _module, _array, volume_patch = self._rename("realm1::pod1::vol1", "vol2")
+
+        volume_patch.assert_called_once_with(name="realm1::pod1::vol2")
+
+    def test_volume_group_member(self):
+        _module, _array, volume_patch = self._rename("vg1/vol1", "vol2")
+
+        volume_patch.assert_called_once_with(name="vg1/vol2")
+
+    def test_pod_volume_group_member(self):
+        _module, array, volume_patch = self._rename("pod1::vg1/vol1", "vol2")
+
+        assert array.get_volumes.call_args[1]["names"] == ["pod1::vg1/vol2"]
+        volume_patch.assert_called_once_with(name="pod1::vg1/vol2")
+
+    def test_rename_given_with_its_container(self):
+        _module, _array, volume_patch = self._rename("pod1::vol1", "pod1::vol2")
+
+        volume_patch.assert_called_once_with(name="pod1::vol2")
+
+    def test_another_container_is_refused(self):
+        module, array, volume_patch = self._rename("pod1::vol1", "pod2::vol2")
+
+        volume_patch.assert_not_called()
+        array.patch_volumes.assert_not_called()
+        assert "cannot move" in module.fail_json.call_args[1]["msg"]
+
+
+class TestCreateInPodAddToPgs:
+    """add_to_pgs reaches the create request for volumes made in a pod"""
+
+    @patch("plugins.modules.purefa_volume._volfact")
+    @patch("plugins.modules.purefa_volume.pg_exists")
+    @patch("plugins.modules.purefa_volume.check_response")
+    @patch("plugins.modules.purefa_volume.human_to_bytes")
+    @patch("plugins.modules.purefa_volume.check_pod")
+    @patch("plugins.modules.purefa_volume.LooseVersion")
+    @patch("plugins.modules.purefa_volume.ReferenceType")
+    @patch("plugins.modules.purefa_volume.VolumePost")
+    def test_count_create_in_pod_carries_the_groups(
+        self,
+        mock_volume_post,
+        mock_reference,
+        mock_lv,
+        mock_check_pod,
+        mock_h2b,
+        mock_check_response,
+        mock_pg_exists,
+        mock_volfact,
+    ):
+        mock_lv.side_effect = float
+        mock_check_pod.return_value = True
+        mock_pg_exists.return_value = True
+        mock_h2b.return_value = 1073741824
+        mock_volfact.return_value = {}
+        mock_reference.side_effect = lambda name: "ref:" + name
+
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = {
+            "name": "pod1::vol",
+            "size": "1G",
+            "count": 2,
+            "start": 0,
+            "digits": 1,
+            "suffix": "",
+            "bw_qos": None,
+            "iops_qos": None,
+            "pgroup": None,
+            "add_to_pgs": ["pod1::pg1"],
+            "promotion_state": None,
+            "priority_operator": None,
+            "priority_value": None,
+            "with_default_protection": False,
+            "context": "",
+        }
+        mock_pod = Mock()
+        mock_pod.promotion_status = "promoted"
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.38"
+        mock_array.get_pods.return_value = Mock(items=[mock_pod])
+        mock_array.get_arrays.return_value = Mock(items=[Mock()])
+        mock_array.post_volumes.return_value = Mock(status_code=200, items=[])
+
+        create_multi_volume(mock_module, mock_array)
+
+        kwargs = mock_array.post_volumes.call_args[1]
+        assert kwargs["names"] == ["pod1::vol0", "pod1::vol1"]
+        assert kwargs["add_to_protection_groups"] == ["ref:pod1::pg1"]
+        assert kwargs["with_default_protection"] is False

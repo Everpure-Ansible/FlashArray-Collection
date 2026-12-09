@@ -43,7 +43,9 @@ options:
   rename:
     description:
     - Value to rename the specified endpoint to.
-    - Rename only applies to the container the current endpoint is in.
+    - Rename only applies to the container the current endpoint is in, so
+      for C(POD::NAME), C(VGROUP/NAME) or C(POD::VGROUP/NAME) give the new
+      name on its own, or with that same container.
     type: str
   host:
     description:
@@ -146,6 +148,9 @@ from ansible_collections.everpure.flasharray.plugins.module_utils.api_helpers im
     get_with_context,
     patch_with_context,
     post_with_context,
+)
+from ansible_collections.everpure.flasharray.plugins.module_utils.common import (
+    rename_target,
 )
 
 CONTEXT_VERSION = "2.38"
@@ -256,12 +261,7 @@ def create_endpoint(module, array):
 def rename_endpoint(module, array, source_exists=True):
     """Rename endpoint within a container, ie vgroup or local array"""
     changed = False
-    target_name = module.params["rename"]
-    if "/" in module.params["rename"] or "::" in module.params["rename"]:
-        module.fail_json(msg="Target endpoint cannot include a container name")
-    if "/" in module.params["name"]:
-        vgroup_name = module.params["name"].split("/")[0]
-        target_name = vgroup_name + "/" + module.params["rename"]
+    target_name = rename_target(module, module.params["name"], module.params["rename"])
     if get_volume(module, target_name, array):
         if source_exists:
             module.fail_json(msg="Target {0} already exists.".format(target_name))
@@ -287,7 +287,7 @@ def rename_endpoint(module, array, source_exists=True):
         check_response(
             res,
             module,
-            f"Rename endpoint {module.params['name']} to {module.params['rename']}",
+            f"Rename endpoint {module.params['name']} to {target_name}",
         )
 
     module.exit_json(changed=changed, volume=_volfact(module, array, target_name))

@@ -51,6 +51,20 @@ from plugins.modules.purefa_endpoint import (
     _volfact,
 )
 
+# module_utils.common is mocked for the module under test, so the real
+# rename_target is put back: the rename tests depend on the names it builds.
+for _name in (
+    "ansible.module_utils.common",
+    "ansible.module_utils.common.process",
+    "ansible.module_utils.facts",
+    "ansible.module_utils.facts.utils",
+):
+    sys.modules.setdefault(_name, MagicMock())
+from plugins.module_utils.common import rename_target as _real_rename_target
+import plugins.modules.purefa_endpoint as _module_under_test
+
+_module_under_test.rename_target = _real_rename_target
+
 
 class TestGetVolume:
     """Test cases for get_volume function"""
@@ -520,3 +534,53 @@ class TestQaFixes:
         assert (
             "Volume Group does not exist" in mock_module.fail_json.call_args[1]["msg"]
         )
+
+
+class TestRenameEndpointInContainer:
+    """An endpoint keeps its pod or volume group when it is renamed"""
+
+    def _rename(self, name, rename):
+        from plugins.modules.purefa_endpoint import rename_endpoint
+
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = {"name": name, "rename": rename, "context": ""}
+        mock_module.fail_json.side_effect = SystemExit(1)
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.38"
+        with patch(
+            "plugins.modules.purefa_endpoint.get_volume", return_value=None
+        ), patch("plugins.modules.purefa_endpoint._volfact", return_value={}), patch(
+            "plugins.modules.purefa_endpoint.check_response"
+        ), patch(
+            "plugins.modules.purefa_endpoint.patch_with_context"
+        ), patch(
+            "plugins.modules.purefa_endpoint.VolumePatch"
+        ) as volume_patch:
+            try:
+                rename_endpoint(mock_module, mock_array)
+            except SystemExit:
+                pass
+        return mock_module, volume_patch
+
+    def test_endpoint_in_a_pod(self):
+        module, volume_patch = self._rename("pod1::pe1", "pe2")
+
+        volume_patch.assert_called_once_with(name="pod1::pe2")
+        assert module.exit_json.call_args[1]["changed"] is True
+
+    def test_endpoint_in_a_pod_volume_group(self):
+        _module, volume_patch = self._rename("pod1::vg1/pe1", "pe2")
+
+        volume_patch.assert_called_once_with(name="pod1::vg1/pe2")
+
+    def test_rename_given_with_its_container(self):
+        _module, volume_patch = self._rename("vg1/pe1", "vg1/pe2")
+
+        volume_patch.assert_called_once_with(name="vg1/pe2")
+
+    def test_another_container_is_refused(self):
+        module, volume_patch = self._rename("pod1::pe1", "pod2::pe2")
+
+        volume_patch.assert_not_called()
+        assert "cannot move" in module.fail_json.call_args[1]["msg"]

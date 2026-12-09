@@ -112,6 +112,8 @@ options:
   rename:
     description:
     - Value to rename the specified volume group to
+    - A volume group in a pod stays in its pod, so give the new name on
+      its own, or with that same pod.
     type: str
     version_added: '1.22.0'
   context:
@@ -230,6 +232,7 @@ from ansible_collections.everpure.flasharray.plugins.module_utils.purefa import 
 from ansible_collections.everpure.flasharray.plugins.module_utils.common import (
     human_to_bytes,
     human_to_real,
+    rename_target,
 )
 from ansible_collections.everpure.flasharray.plugins.module_utils.version import (
     LooseVersion,
@@ -366,7 +369,7 @@ def rename_exists(module, array):
         "get_volume_groups",
         CONTEXT_API_VERSION,
         module,
-        names=[module.params["rename"]],
+        names=[rename_target(module, module.params["name"], module.params["rename"])],
     )
     return bool(res.status_code == 200)
 
@@ -420,20 +423,21 @@ def get_vgroup(module, array):
 
 
 def rename_vgroup(module, array):
-    changed = False
-    if not rename_exists(module, array):
-        changed = True
-        if not module.check_mode:
-            res = patch_with_context(
-                array,
-                "patch_volume_groups",
-                CONTEXT_API_VERSION,
-                module,
-                names=[module.params["name"]],
-                volume_group=VolumeGroupPatch(name=module.params["rename"]),
-            )
-            check_response(res, module, f"Rename to {module.params['rename']}")
-    module.exit_json(changed=changed)
+    """Rename a volume group within its pod, or on the array"""
+    target_name = rename_target(module, module.params["name"], module.params["rename"])
+    if rename_exists(module, array):
+        module.fail_json(msg="Volume group {0} already exists.".format(target_name))
+    if not module.check_mode:
+        res = patch_with_context(
+            array,
+            "patch_volume_groups",
+            CONTEXT_API_VERSION,
+            module,
+            names=[module.params["name"]],
+            volume_group=VolumeGroupPatch(name=target_name),
+        )
+        check_response(res, module, f"Rename to {target_name}")
+    module.exit_json(changed=True)
 
 
 def make_vgroup(module, array):

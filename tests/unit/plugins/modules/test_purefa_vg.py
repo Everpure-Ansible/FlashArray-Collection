@@ -8,6 +8,8 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import sys
+
+import pytest
 from unittest.mock import Mock, patch, MagicMock
 from packaging.version import Version as LooseVersion
 
@@ -62,6 +64,20 @@ from plugins.modules.purefa_vg import (
     _qos_clear_requested,
     _qos_patch,
 )
+
+# module_utils.common is mocked for the module under test, so the real
+# rename_target is put back: the rename tests depend on the names it builds.
+for _name in (
+    "ansible.module_utils.common",
+    "ansible.module_utils.common.process",
+    "ansible.module_utils.facts",
+    "ansible.module_utils.facts.utils",
+):
+    sys.modules.setdefault(_name, MagicMock())
+from plugins.module_utils.common import rename_target as _real_rename_target
+import plugins.modules.purefa_vg as _module_under_test
+
+_module_under_test.rename_target = _real_rename_target
 import plugins.modules.purefa_vg as _vg_module
 
 
@@ -97,7 +113,7 @@ class TestRenameExists:
         """Test rename_exists returns True when target exists"""
         mock_loose_version.side_effect = lambda x: float(x) if x != "2.0" else 2.0
         mock_module = Mock()
-        mock_module.params = {"rename": "new-vg", "context": ""}
+        mock_module.params = {"name": "old-vg", "rename": "new-vg", "context": ""}
         mock_array = Mock()
         mock_array.get_rest_version.return_value = "2.0"
         mock_array.get_volume_groups.return_value = Mock(status_code=200)
@@ -111,7 +127,7 @@ class TestRenameExists:
         """Test rename_exists returns False when target doesn't exist"""
         mock_loose_version.side_effect = lambda x: float(x) if x != "2.0" else 2.0
         mock_module = Mock()
-        mock_module.params = {"rename": "new-vg", "context": ""}
+        mock_module.params = {"name": "old-vg", "rename": "new-vg", "context": ""}
         mock_array = Mock()
         mock_array.get_rest_version.return_value = "2.0"
         mock_array.get_volume_groups.return_value = Mock(status_code=404)
@@ -322,12 +338,18 @@ class TestRenameVgroup:
         mock_module = Mock()
         mock_module.check_mode = False
         mock_module.params = {"name": "old-vg", "rename": "existing-vg", "context": ""}
+        mock_module.fail_json.side_effect = SystemExit(1)
         mock_array = Mock()
         mock_array.get_rest_version.return_value = "2.0"
 
-        rename_vgroup(mock_module, mock_array)
+        with pytest.raises(SystemExit):
+            rename_vgroup(mock_module, mock_array)
 
-        mock_module.exit_json.assert_called_once_with(changed=False)
+        # Source and target both exist: a conflict, not a completed rename
+        mock_module.fail_json.assert_called_once_with(
+            msg="Volume group existing-vg already exists."
+        )
+        mock_array.patch_volume_groups.assert_not_called()
 
 
 class TestUpdateVgroup:
@@ -2014,3 +2036,26 @@ class TestUpdateVgroupQosTypo:
         assert "out of range" in mock_module.fail_json.call_args[1]["msg"]
         mock_array.patch_volume_groups.assert_not_called()
         mock_qos_patch.assert_not_called()
+
+
+class TestRenameVgroupInPod:
+    """A volume group in a pod is renamed within its pod"""
+
+    @patch("plugins.modules.purefa_vg.check_response")
+    @patch("plugins.modules.purefa_vg.VolumeGroupPatch")
+    @patch("plugins.modules.purefa_vg.LooseVersion", side_effect=float)
+    def test_rename_sends_the_pod_qualified_name(self, mock_lv, mock_patch, mock_check):
+        mock_module = Mock()
+        mock_module.check_mode = False
+        mock_module.params = {"name": "pod1::vg1", "rename": "vg2", "context": ""}
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.0"
+        mock_array.get_volume_groups.return_value = Mock(status_code=404)
+
+        rename_vgroup(mock_module, mock_array)
+
+        # The existence check and the PATCH both use the name in the pod
+        assert mock_array.get_volume_groups.call_args[1]["names"] == ["pod1::vg2"]
+        mock_patch.assert_called_once_with(name="pod1::vg2")
+        assert mock_array.patch_volume_groups.call_args[1]["names"] == ["pod1::vg1"]
+        mock_module.exit_json.assert_called_once_with(changed=True)
