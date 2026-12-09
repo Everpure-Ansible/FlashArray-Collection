@@ -81,6 +81,10 @@ options:
   nfs_version:
     description:
     - NFS protocol version allowed for the export
+    - Every rule of an NFS policy carries the same versions, so this is a
+      setting of the whole policy and a change updates all of its rules. It
+      is applied once the policy has a rule, and a rule added without it
+      gets the versions of the policy.
     type: list
     elements: str
     choices: [ nfsv3, nfsv4 ]
@@ -152,6 +156,9 @@ options:
     - Targets to notify when usage approaches the quota limit.
     - The list of notification targets is a comma-separated string
     - If not specified, notification targets are not assigned.
+    - A rule is found by its limit, enforcement and targets, so a rule that
+      has targets is removed with I(state=absent) only when the same targets
+      are given, or by I(rule_name).
     type: list
     elements: str
     choices: [ user, group, none ]
@@ -197,7 +204,10 @@ options:
     description:
     - The security flavors to use for accessing files on a mount point.
     - If the server does not support the requested flavor, the mount operation fails.
-    - This operation updates all rules of the specified policy.
+    - Every rule of an NFS policy carries the same flavors, so this is a
+      setting of the whole policy and a change updates all of its rules, with
+      or without I(client). It is applied once the policy has a rule, and a
+      rule added without it gets the flavors of the policy.
     type: list
     elements: str
     choices: [ auth_sys, krb5, krb5i, krb5p ]
@@ -277,6 +287,7 @@ options:
   rule_name:
     description:
     - Name of rule to update for a quota policy
+    - With I(state=absent), the name of the rule to remove
     type: str
     version_added: 1.34.0
   context:
@@ -440,6 +451,15 @@ EXAMPLES = r"""
     name: foo
     policy: quota
     quota_limit: 10G
+    state: absent
+    fa_url: 10.10.10.2
+    api_token: e31060a7-21fc-e277-6240-25983c6c4592
+
+- name: Remove quota rule r_10 from quota policy foo
+  everpure.flasharray.purefa_policy:
+    name: foo
+    policy: quota
+    rule_name: r_10
     state: absent
     fa_url: 10.10.10.2
     api_token: e31060a7-21fc-e277-6240-25983c6c4592
@@ -757,6 +777,15 @@ def rename_policy(module, array):
     module.exit_json(changed=changed)
 
 
+def quota_notifications_string(module):
+    """The notification targets of a quota rule as the array stores them"""
+    targets = module.params.get("quota_notifications") or []
+    if not targets or "none" in targets:
+        # A rule created with no target is stored as "none"
+        return "none"
+    return ",".join(targets)
+
+
 def delete_policy(module, array):
     """Delete a file system policy or rule within a policy"""
     changed = True
@@ -986,8 +1015,12 @@ def delete_policy(module, array):
                                     f"{module.params['name']}. Error: {directory_removed.errors[0].message}"
                                 )
         else:  # quota
-            if module.params["quota_limit"]:
-                quota_limit = human_to_bytes(module.params["quota_limit"])
+            rule_name = module.params.get("rule_name")
+            if rule_name or module.params["quota_limit"]:
+                quota_limit = None
+                if module.params["quota_limit"]:
+                    quota_limit = human_to_bytes(module.params["quota_limit"])
+                notifications = quota_notifications_string(module)
                 rules_res = get_with_context(
                     array,
                     "get_policies_quota_rules",
@@ -998,27 +1031,30 @@ def delete_policy(module, array):
                 rules = list(rules_res.items) if rules_res.status_code == 200 else []
                 if rules:
                     for rule in rules:
-                        if rule.quota_limit == quota_limit:
-                            if (
-                                module.params["quota_enforced"] == rule.enforced
-                                and ",".join(module.params["quota_notifications"])
-                                == rule.notifications
-                            ):
-                                res = delete_with_context(
-                                    array,
-                                    "delete_policies_quota_rules",
-                                    CONTEXT_VERSION,
-                                    module,
-                                    policy_names=[module.params["name"]],
-                                    names=[rule.name],
+                        if rule_name:
+                            wanted = rule.name == rule_name
+                        else:
+                            wanted = (
+                                rule.quota_limit == quota_limit
+                                and module.params["quota_enforced"] == rule.enforced
+                                and notifications == rule.notifications
+                            )
+                        if wanted:
+                            res = delete_with_context(
+                                array,
+                                "delete_policies_quota_rules",
+                                CONTEXT_VERSION,
+                                module,
+                                policy_names=[module.params["name"]],
+                                names=[rule.name],
+                            )
+                            if res.status_code == 200:
+                                changed = True
+                            else:
+                                module.fail_json(
+                                    msg=f"Deletion of Quota rule failed. "
+                                    f"Error: {res.errors[0].message}"
                                 )
-                                if res.status_code == 200:
-                                    changed = True
-                                else:
-                                    module.fail_json(
-                                        msg=f"Deletion of Quota rule failed. "
-                                        f"Error: {res.errors[0].message}"
-                                    )
             if module.params["directory"]:
                 members_res = get_with_context(
                     array,
@@ -1050,7 +1086,11 @@ def delete_policy(module, array):
                                 )
                             else:
                                 changed = True
-            if not module.params["quota_limit"] and not module.params["directory"]:
+            if (
+                not module.params["quota_limit"]
+                and not module.params["directory"]
+                and not rule_name
+            ):
                 members_res = get_with_context(
                     array,
                     "get_policies_quota_members",
@@ -1179,6 +1219,7 @@ def create_policy(module, array, all_squash):
                     )
                 if (
                     LooseVersion(api_version) >= LooseVersion(SECURITY_VERSION)
+                    and module.params["client"]
                     and module.params["security"]
                 ):
                     policy = PolicyNfsPatch(
@@ -1413,7 +1454,7 @@ def create_policy(module, array, all_squash):
                     rules = PolicyrulequotapostRules(
                         enforced=module.params["quota_enforced"],
                         quota_limit=quota,
-                        notifications=",".join(module.params["quota_notifications"]),
+                        notifications=quota_notifications_string(module),
                     )
                     rule = PolicyRuleQuotaPost(rules=[rules])
                     res = post_with_context(
@@ -1503,8 +1544,8 @@ def nfs_rule_differs(rule, fields):
     return False
 
 
-def nfs_policy_has_rules(module, array):
-    """True when the NFS policy has at least one client rule"""
+def nfs_policy_rules(module, array):
+    """The client rules of the NFS policy"""
     res = get_with_context(
         array,
         "get_policies_nfs_client_rules",
@@ -1513,8 +1554,8 @@ def nfs_policy_has_rules(module, array):
         policy_names=[module.params["name"]],
     )
     if res.status_code != 200:
-        return False
-    return bool(list(getattr(res, "items", None) or []))
+        return []
+    return list(getattr(res, "items", None) or [])
 
 
 def update_policy(module, array, api_version, all_squash):
@@ -1547,14 +1588,24 @@ def update_policy(module, array, api_version, all_squash):
             )
         else:
             current_user_map = list(res.items)[0].user_mapping_enabled
-        if module.params["nfs_version"] and nfs_policy_has_rules(module, array):
-            # The policy-level nfs_version is derived from the client rules:
-            # on a policy with no rules the PATCH fails with "No rules found
-            # in the policy to update", and the first rule added carries
-            # nfs_version itself, so only compare and patch once rules exist
-            if sorted(module.params["nfs_version"]) != sorted(
-                getattr(current_policy, "nfs_version", None) or []
-            ):
+        # Every rule of an NFS policy carries the same nfs_version and the
+        # same security, so both are set on the policy, which updates all of
+        # its rules. On a policy with no rules that PATCH fails with "No
+        # rules found in the policy to update": there the first rule added
+        # carries them.
+        rules = nfs_policy_rules(module, array)
+        policy_wide = {}
+        for option, minimum, label in (
+            ("nfs_version", NFS_VERSION, "NFS version"),
+            ("security", SECURITY_VERSION, "security"),
+        ):
+            if not rules or LooseVersion(minimum) > LooseVersion(api_version):
+                continue
+            current = getattr(current_policy, option, None)
+            current = list(current) if isinstance(current, (list, tuple)) else []
+            wanted = module.params.get(option)
+            policy_wide[option] = wanted or current
+            if wanted and sorted(wanted) != sorted(current):
                 changed_nfs = True
                 if not module.check_mode:
                     res = patch_with_context(
@@ -1563,12 +1614,12 @@ def update_policy(module, array, api_version, all_squash):
                         CONTEXT_VERSION,
                         module,
                         names=[module.params["name"]],
-                        policy=PolicyNfsPatch(nfs_version=module.params["nfs_version"]),
+                        policy=PolicyNfsPatch(**{option: wanted}),
                     )
                     check_response(
                         res,
                         module,
-                        f"Changing NFS version for NFS policy {module.params['name']}",
+                        f"Changing {label} for NFS policy {module.params['name']}",
                     )
         if (
             module.params["user_mapping"] is not None
@@ -1608,20 +1659,21 @@ def update_policy(module, array, api_version, all_squash):
                     f"Enabling/disabling NFS policy {module.params['name']}",
                 )
         if module.params["client"]:
-            res = get_with_context(
-                array,
-                "get_policies_nfs_client_rules",
-                CONTEXT_VERSION,
-                module,
-                policy_names=[module.params["name"]],
-            )
-            rules = list(res.items) if res.status_code == 200 else []
             current_rule = None
             for rule in rules:
                 if rule.client == module.params["client"]:
                     current_rule = rule
                     break
             fields = nfs_rule_fields(module, api_version, all_squash)
+            if current_rule is None:
+                # A new rule of a policy that has rules must match them
+                for option, value in policy_wide.items():
+                    if value and option not in fields:
+                        fields[option] = value
+            else:
+                # nfs_version and security were settled on the policy above
+                fields.pop("nfs_version", None)
+                fields.pop("security", None)
             if current_rule is None:
                 rule = PolicyRuleNfsClientPost(
                     rules=[
@@ -2446,14 +2498,7 @@ def update_policy(module, array, api_version, all_squash):
                             one_enforced = True
                     for rule in current_rules:
                         rule_exists = False
-                        if not module.params["quota_notifications"]:
-                            current_notifications = "none"
-                        else:
-                            if "none" in module.params["quota_notifications"]:
-                                module.params["quota_notifications"] = ["none"]
-                            current_notifications = ",".join(
-                                module.params["quota_notifications"]
-                            )
+                        current_notifications = quota_notifications_string(module)
                         if bool(
                             (rule.quota_limit == quota)
                             and (rule.enforced == module.params["quota_enforced"])
@@ -2466,9 +2511,7 @@ def update_policy(module, array, api_version, all_squash):
                             module.fail_json(
                                 msg="Only one enforced rule can be defined per policy"
                             )
-                        if "none" in module.params["quota_notifications"]:
-                            module.params["quota_notifications"] = ["none"]
-                        notifications = ",".join(module.params["quota_notifications"])
+                        notifications = quota_notifications_string(module)
                         rules = PolicyrulequotapostRules(
                             enforced=module.params["quota_enforced"],
                             quota_limit=quota,
@@ -2495,7 +2538,7 @@ def update_policy(module, array, api_version, all_squash):
                 rules = PolicyrulequotapostRules(
                     enforced=module.params["quota_enforced"],
                     quota_limit=quota,
-                    notifications=",".join(module.params["quota_notifications"]),
+                    notifications=quota_notifications_string(module),
                 )
                 rule = PolicyRuleQuotaPost(rules=[rules])
                 changed_quota = True
