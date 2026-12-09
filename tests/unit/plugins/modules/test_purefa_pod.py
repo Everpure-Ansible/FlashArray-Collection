@@ -8,6 +8,8 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import sys
+
+import pytest
 from unittest.mock import Mock, patch, MagicMock
 from packaging.version import Version as LooseVersion
 
@@ -1321,7 +1323,7 @@ class TestUpdatePodPromotion:
         update_pod(mock_module, mock_array)
 
         mock_module.warn.assert_called_once()
-        mock_module.exit_json.assert_called_once_with(changed=True)
+        mock_module.exit_json.assert_called_once_with(changed=False)
 
 
 class TestUpdatePodPromoteDemote:
@@ -1452,11 +1454,13 @@ class TestUpdatePodPromoteDemote:
         mock_config.promotion_status = "demoted"
         mock_get_with_context.return_value = Mock(status_code=200, items=[mock_config])
         mock_get_undo_pod.return_value = None  # No undo pod
+        mock_module.fail_json.side_effect = SystemExit(1)
 
-        update_pod(mock_module, mock_array)
+        with pytest.raises(SystemExit):
+            update_pod(mock_module, mock_array)
 
-        mock_module.warn.assert_called_once()  # Warning about missing undo pod
-        mock_module.exit_json.assert_called_once_with(changed=False)
+        assert "no undo-demote pod" in mock_module.fail_json.call_args[1]["msg"]
+        mock_module.exit_json.assert_not_called()
 
     @patch("plugins.modules.purefa_pod.check_response")
     @patch("plugins.modules.purefa_pod.patch_with_context")
@@ -2024,7 +2028,7 @@ class TestPromoteDemotePod:
             "failover": None,
             "mediator": "purestorage",
             "promote": True,
-            "undo": None,
+            "undo": True,
             "quiesce": None,
             "quota": None,
             "default_protection_pg": None,
@@ -2084,12 +2088,13 @@ class TestPromoteDemotePod:
 
         # No undo pods
         mock_get_undo_pod.return_value = []
+        mock_module.fail_json.side_effect = SystemExit(1)
 
-        update_pod(mock_module, mock_array)
+        with pytest.raises(SystemExit):
+            update_pod(mock_module, mock_array)
 
-        mock_module.warn.assert_called()
-        # Changed should be False since we can't promote without undo pods
-        mock_module.exit_json.assert_called()
+        assert "no undo-demote pod" in mock_module.fail_json.call_args[1]["msg"]
+        mock_patch_with_context.assert_not_called()
 
     @patch("plugins.modules.purefa_pod.patch_with_context")
     @patch("plugins.modules.purefa_pod.get_undo_pod")
@@ -3394,3 +3399,157 @@ class TestUnreadableQuotaFailsBeforeAnyRequest:
 
         assert mock_parse_size.call_args[0][:2] == (module, "quota")
         mock_get_array.assert_not_called()
+
+
+def _pod_params(**overrides):
+    params = {
+        "name": "test-pod",
+        "context": "",
+        "failover": None,
+        "mediator": None,
+        "promote": None,
+        "undo": None,
+        "quiesce": None,
+        "quota": None,
+        "default_protection_pg": None,
+        "priority_adjustment": None,
+        "rename": None,
+    }
+    params.update(overrides)
+    return params
+
+
+class TestMediatorOnlyWhenGiven:
+    """An omitted mediator leaves the pod's mediator alone"""
+
+    def _update(self, mediator, status_code=200, check_mode=False):
+        mock_module = Mock()
+        mock_module.check_mode = check_mode
+        mock_module.params = _pod_params(mediator=mediator)
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.38"
+        mock_config = Mock()
+        mock_config.failover_preferences = []
+        mock_config.mediator = "onprem-mediator.example.com"
+        with patch("plugins.modules.purefa_pod.get_with_context") as mock_get, patch(
+            "plugins.modules.purefa_pod.patch_with_context"
+        ) as mock_patch, patch("plugins.modules.purefa_pod.PodPatch") as pod_patch:
+            mock_get.return_value = Mock(status_code=200, items=[mock_config])
+            mock_patch.return_value = Mock(
+                status_code=status_code, errors=[Mock(message="unreachable")]
+            )
+            update_pod(mock_module, mock_array)
+        return mock_module, mock_patch, pod_patch
+
+    def test_omitted_mediator_is_not_reset(self):
+        module, mock_patch, _pod_patch = self._update(None)
+
+        mock_patch.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_given_mediator_is_set(self):
+        module, mock_patch, pod_patch = self._update("purestorage")
+
+        pod_patch.assert_called_once_with(mediator="purestorage")
+        mock_patch.assert_called_once()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_given_mediator_in_check_mode(self):
+        module, mock_patch, _pod_patch = self._update("purestorage", check_mode=True)
+
+        mock_patch.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_refused_mediator_is_not_a_change(self):
+        module, _mock_patch, _pod_patch = self._update("purestorage", status_code=400)
+
+        module.warn.assert_called_once()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_same_mediator_is_no_change(self):
+        module, mock_patch, _pod_patch = self._update("onprem-mediator.example.com")
+
+        mock_patch.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+
+class TestPromoteUndoRules:
+    """promote with undo omitted, true or false"""
+
+    def _promote(self, undo, undo_pods, check_mode=False):
+        mock_module = Mock()
+        mock_module.check_mode = check_mode
+        mock_module.params = _pod_params(promote=True, undo=undo)
+        mock_module.fail_json.side_effect = SystemExit(1)
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.38"
+        mock_config = Mock()
+        mock_config.failover_preferences = []
+        mock_config.mediator = "purestorage"
+        mock_config.array_count = 1
+        mock_config.promotion_status = "demoted"
+        pods = []
+        for pod_name in undo_pods:
+            pod = Mock()
+            pod.name = pod_name
+            pods.append(pod)
+        with patch("plugins.modules.purefa_pod.get_with_context") as mock_get, patch(
+            "plugins.modules.purefa_pod.patch_with_context"
+        ) as mock_patch, patch(
+            "plugins.modules.purefa_pod.get_undo_pod", return_value=pods or None
+        ) as mock_undo, patch(
+            "plugins.modules.purefa_pod.check_response"
+        ), patch(
+            "plugins.modules.purefa_pod.LooseVersion", side_effect=LooseVersion
+        ):
+            mock_get.return_value = Mock(status_code=200, items=[mock_config])
+            mock_patch.return_value = Mock(status_code=200)
+            try:
+                update_pod(mock_module, mock_array)
+            except SystemExit:
+                pass
+        return mock_module, mock_patch, mock_undo
+
+    def test_undo_omitted_with_an_undo_pod_fails(self):
+        module, mock_patch, _undo = self._promote(None, ["test-pod.undo-demote.1"])
+
+        mock_patch.assert_not_called()
+        message = module.fail_json.call_args[1]["msg"]
+        assert "test-pod.undo-demote.1" in message
+        assert "Set undo to true" in message
+
+    def test_undo_omitted_with_an_undo_pod_fails_in_check_mode(self):
+        module, mock_patch, _undo = self._promote(
+            None, ["test-pod.undo-demote.1"], check_mode=True
+        )
+
+        mock_patch.assert_not_called()
+        module.fail_json.assert_called_once()
+
+    def test_undo_omitted_without_an_undo_pod_is_a_plain_promotion(self):
+        module, mock_patch, _undo = self._promote(None, [])
+
+        mock_patch.assert_called_once()
+        assert "promote_from" not in mock_patch.call_args[1]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_undo_true_promotes_from_the_newest_undo_pod(self):
+        module, mock_patch, _undo = self._promote(
+            True, ["test-pod.undo-demote.1", "test-pod.undo-demote.2"]
+        )
+
+        assert mock_patch.call_args[1]["promote_from"] == "test-pod.undo-demote.2"
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_undo_true_without_an_undo_pod_fails(self):
+        module, mock_patch, _undo = self._promote(True, [])
+
+        mock_patch.assert_not_called()
+        assert "no undo-demote pod" in module.fail_json.call_args[1]["msg"]
+
+    def test_undo_false_ignores_the_undo_pods(self):
+        module, mock_patch, mock_undo = self._promote(False, ["test-pod.undo-demote.1"])
+
+        mock_undo.assert_not_called()
+        assert "promote_from" not in mock_patch.call_args[1]
+        module.exit_json.assert_called_once_with(changed=True)
