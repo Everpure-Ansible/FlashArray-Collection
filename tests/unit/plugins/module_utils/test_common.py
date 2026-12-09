@@ -24,6 +24,7 @@ from plugins.module_utils.common import (
     human_to_bytes,
     human_to_real,
     parse_size,
+    rename_target,
     convert_to_millisecs,
     convert_time_to_millisecs,
 )
@@ -302,3 +303,49 @@ class TestHumanToRealEmpty:
 
     def test_empty_string(self):
         assert human_to_real("") == 0
+
+
+class TestRenameTarget:
+    """Tests for rename_target function."""
+
+    def _target(self, name, rename):
+        from unittest.mock import Mock
+
+        module = Mock()
+        module.fail_json.side_effect = SystemExit(1)
+        return rename_target(module, name, rename), module
+
+    def test_array_level_name(self):
+        assert self._target("vol1", "vol2")[0] == "vol2"
+
+    def test_pod_member(self):
+        assert self._target("pod1::vol1", "vol2")[0] == "pod1::vol2"
+
+    def test_realm_pod_member(self):
+        assert self._target("realm1::pod1::vol1", "vol2")[0] == "realm1::pod1::vol2"
+
+    def test_volume_group_member(self):
+        assert self._target("vg1/vol1", "vol2")[0] == "vg1/vol2"
+
+    def test_pod_volume_group_member(self):
+        assert self._target("pod1::vg1/vol1", "vol2")[0] == "pod1::vg1/vol2"
+
+    def test_rename_given_with_the_same_container(self):
+        assert self._target("pod1::vg1/vol1", "pod1::vg1/vol2")[0] == "pod1::vg1/vol2"
+        assert self._target("pod1::vol1", "pod1::vol2")[0] == "pod1::vol2"
+
+    def test_rename_into_another_container_fails(self):
+        import pytest
+        from unittest.mock import Mock
+
+        for name, rename in (
+            ("pod1::vol1", "pod2::vol2"),
+            ("vol1", "pod1::vol2"),
+            ("vg1/vol1", "vg2/vol2"),
+            ("pod1::vg1/vol1", "pod1::vol2"),
+        ):
+            module = Mock()
+            module.fail_json.side_effect = SystemExit(1)
+            with pytest.raises(SystemExit):
+                rename_target(module, name, rename)
+            assert "cannot move" in module.fail_json.call_args[1]["msg"]

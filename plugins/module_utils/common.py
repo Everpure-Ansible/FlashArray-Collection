@@ -97,6 +97,29 @@ def parse_size(module, option, minimum=None, multiple=None):
     return size
 
 
+def _container_prefix(name):
+    """The pod, realm and volume group part of a name, with its separator"""
+    return name[: max(name.rfind("/") + 1, name.rfind("::") + 2 if "::" in name else 0)]
+
+
+def rename_target(module, name, rename):
+    """Return the full name that ``rename`` gives the volume or volume group ``name``
+
+    The array takes the new name with its container and refuses a bare one
+    ("Cannot move volume through rename"), so the pod, realm or volume group
+    of ``name`` is kept. ``rename`` may be given bare or with that same
+    container; another container is a move, which a rename cannot do.
+    """
+    prefix = _container_prefix(name)
+    given = _container_prefix(rename)
+    if given and given != prefix:
+        module.fail_json(
+            msg="rename '{0}' names another pod, realm or volume group than "
+            "'{1}'. A rename cannot move an object.".format(rename, name)
+        )
+    return prefix + rename[len(given) :]
+
+
 def human_to_real(iops):
     """Given a human-readable string (e.g. 2K, 30M IOPs),
     return the real number.  Will return 0 if the argument has
