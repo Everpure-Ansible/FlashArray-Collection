@@ -1,0 +1,5 @@
+bugfixes:
+  - "purefa_dsrole - a different ``role`` or ``access_policy`` on an existing mapping is now applied; before, the task reported changed on every run and the mapping kept its binding."
+  - "purefa_dsrole - ``group`` and ``group_base`` are compared only when they are given, so a task that changes only the role no longer reports changed on every run."
+  - "purefa_dsrole - a built-in mapping (``array_admin``, ``storage_admin``, ``ops_admin``, ``readonly``) given another ``role`` or an ``access_policy`` now fails instead of ignoring the option; use another ``name`` for such a mapping."
+  - "purefa_dsrole - a change of role or access policy through ``context`` fails with a message, because the array does not route it to another fleet member."

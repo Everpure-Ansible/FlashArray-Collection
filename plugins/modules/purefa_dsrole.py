@@ -39,6 +39,8 @@ options:
   role:
     description:
     - The built-in directory service role to work on.
+    - The four built-in mappings keep their own role. Any other mapping can
+      be moved to another role, or to a custom I(access_policy).
     - Mutually exclusive with I(access_policy).
     - Either I(role) or I(access_policy) is required when I(state=present).
     type: str
@@ -50,6 +52,8 @@ options:
     - Mutually exclusive with I(role).
     - Either I(role) or I(access_policy) is required when I(state=present).
     - Requires Purity//FA 6.6.9, or higher (REST 2.36).
+    - On an existing mapping this replaces the role or policies it is bound
+      to. That change cannot be made through I(context).
     type: str
     version_added: '1.44.0'
   group_base:
@@ -136,10 +140,11 @@ try:
     from pypureclient.flasharray import (
         DirectoryServiceRole,
         DirectoryServiceRolePost,
+        PolicyAssignmentPost,
+        PolicyAssignmentPostPolicy,
         Reference,
         ReferenceNoId,
         ReferenceWithType,
-        FixedReferenceWithType,
     )
 except ImportError:
     HAS_PYPURECLIENT = False
@@ -160,6 +165,8 @@ from ansible_collections.everpure.flasharray.plugins.module_utils.api_helpers im
     patch_with_context,
     post_with_context,
 )
+
+BUILTIN_ROLES = ("array_admin", "storage_admin", "ops_admin", "readonly")
 
 
 def update_role(module, array):
@@ -188,100 +195,104 @@ def update_role(module, array):
             )
         module.exit_json(changed=True)
 
+    name = module.params["name"]
     res = get_with_context(
         array,
         "get_directory_services_roles",
         CONTEXT_VERSION,
         module,
-        names=[module.params["name"]],
+        names=[name],
     )
     role = list(res.items)[0]
-    if module.params["name"] not in [
-        "array_admin",
-        "storage_admin",
-        "ops_admin",
-        "readonly",
-    ]:
-        if module.params.get("access_policy"):
-            current_policies = sorted(
+    # The group is compared only when it is given
+    group_change = module.params["group"] is not None and (
+        getattr(role, "group_base", None) != module.params["group_base"]
+        or getattr(role, "group", None) != module.params["group"]
+    )
+    wanted = module.params.get("access_policy") or module.params["role"]
+    policies = None
+    role_change = False
+    if name in BUILTIN_ROLES:
+        # A built-in mapping is bound to the role of its own name
+        if wanted != name:
+            module.fail_json(
+                msg=f"The built-in mapping {name} keeps its own role. Use another "
+                "name for a mapping to a different role or access policy"
+            )
+    elif LooseVersion(POLICY_API_VERSION) <= LooseVersion(array.get_rest_version()):
+        # A PATCH cannot change the policy of a mapping: it is answered with
+        # 200 and nothing changes. The policies are attached and detached
+        # through the membership endpoints, which are not routed to another
+        # fleet member.
+        context = module.params["context"]
+        if context and context != list(array.get_arrays().items)[0].name:
+            bound = sorted(
                 policy.name
                 for policy in (getattr(role, "management_access_policies", None) or [])
             )
-            if (
-                getattr(role, "group_base", None) != module.params["group_base"]
-                or getattr(role, "group", None) != module.params["group"]
-                or current_policies != [module.params["access_policy"]]
-            ):
-                changed = True
-                if not module.check_mode:
-                    res = patch_with_context(
-                        array,
-                        "patch_directory_services_roles",
-                        CONTEXT_VERSION,
-                        module,
-                        names=[module.params["name"]],
-                        directory_service_roles=DirectoryServiceRole(
-                            group_base=module.params["group_base"],
-                            group=module.params["group"],
-                            management_access_policies=[
-                                FixedReferenceWithType(
-                                    name=module.params["access_policy"]
-                                )
-                            ],
-                        ),
-                    )
-                    check_response(
-                        res,
-                        module,
-                        f"Update Directory Service Role {module.params['name']}",
-                    )
-        elif (
-            getattr(role, "group_base", None) != module.params["group_base"]
-            or getattr(role, "group", None) != module.params["group"]
-            or getattr(getattr(role, "role", None), "name", None)
-            != module.params["role"]
-        ):
-            changed = True
-            if not module.check_mode:
-                res = patch_with_context(
-                    array,
-                    "patch_directory_services_roles",
-                    CONTEXT_VERSION,
-                    module,
-                    names=[module.params["name"]],
-                    directory_service_roles=DirectoryServiceRole(
-                        group_base=module.params["group_base"],
-                        group=module.params["group"],
-                        role=Reference(name=module.params["role"]),
-                    ),
+            if bound and bound != [wanted]:
+                module.fail_json(
+                    msg=f"The policy of Directory Service Role {name} cannot be "
+                    "changed through context. Run the task against the array itself"
                 )
-                check_response(
-                    res,
-                    module,
-                    f"Update Directory Service Role {module.params['name']}",
-                )
+        else:
+            res = array.get_directory_services_roles_policies_management_access(
+                member_names=[name]
+            )
+            check_response(
+                res, module, f"Reading the policies of Directory Service Role {name}"
+            )
+            policies = [item.policy.name for item in res.items]
+            if policies == [wanted]:
+                policies = None
     else:
-        if (
-            getattr(role, "group_base", None) != module.params["group_base"]
-            or getattr(role, "group", None) != module.params["group"]
-        ):
-            changed = True
-            if not module.check_mode:
-                res = patch_with_context(
-                    array,
-                    "patch_directory_services_roles",
-                    CONTEXT_VERSION,
-                    module,
-                    names=[module.params["name"]],
-                    directory_service_roles=DirectoryServiceRole(
-                        group_base=module.params["group_base"],
-                        group=module.params["group"],
+        role_change = (
+            getattr(getattr(role, "role", None), "name", None) != module.params["role"]
+        )
+
+    changed = group_change or role_change or policies is not None
+    if changed and not module.check_mode:
+        if group_change or role_change:
+            fields = {}
+            if group_change:
+                fields = {
+                    "group_base": module.params["group_base"],
+                    "group": module.params["group"],
+                }
+            if role_change:
+                fields["role"] = Reference(name=module.params["role"])
+            res = patch_with_context(
+                array,
+                "patch_directory_services_roles",
+                CONTEXT_VERSION,
+                module,
+                names=[name],
+                directory_service_roles=DirectoryServiceRole(**fields),
+            )
+            check_response(res, module, f"Update Directory Service Role {name}")
+        if policies is not None:
+            # Attach before detaching: a mapping cannot be left without a policy
+            if wanted not in policies:
+                res = array.post_directory_services_roles_policies_management_access(
+                    member_names=[name],
+                    policies=PolicyAssignmentPost(
+                        policies=[
+                            PolicyAssignmentPostPolicy(policy=Reference(name=wanted))
+                        ]
                     ),
+                )
+                check_response(
+                    res, module, f"Binding Directory Service Role {name} to {wanted}"
+                )
+            others = [policy for policy in policies if policy != wanted]
+            if others:
+                res = array.delete_directory_services_roles_policies_management_access(
+                    member_names=[name], policy_names=others
                 )
                 check_response(
                     res,
                     module,
-                    f"Update Directory Service Role {module.params['name']}",
+                    f"Unbinding Directory Service Role {name} from {', '.join(others)}",
                 )
     module.exit_json(changed=changed)
 
