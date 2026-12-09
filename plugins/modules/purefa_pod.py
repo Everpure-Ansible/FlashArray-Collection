@@ -76,8 +76,10 @@ options:
   mediator:
     description:
     - Name of the mediator to use for a pod
+    - A new pod uses the Pure1 Cloud Mediator, C(purestorage), unless another
+      one is given. The mediator of an existing pod is changed only when this
+      option is given.
     type: str
-    default: purestorage
   promote:
     description:
       - Promote/demote any pod not in a stretched relationship.
@@ -95,8 +97,12 @@ options:
     type: bool
   undo:
     description:
-      - Use the undo-demote pod when I(promote) is true and promoting an ActiveDR pod.
-      - This will default to True
+      - When I(promote) is true, C(true) promotes the pod from its newest
+        undo-demote pod, which returns it to its content at demotion and
+        discards what was replicated since. C(false) promotes the pod with
+        its current content, as an ActiveDR failover does.
+      - It must be given when the pod has an undo-demote pod. Without one
+        the pod is promoted with its current content, and C(true) fails.
     required: false
     type: bool
   eradicate_undo:
@@ -474,7 +480,7 @@ def create_pod(module, array):
                 pod=PodPost(),
             )
         check_response(res, module, f"Pod {module.params['name']} creation")
-        if module.params["mediator"] != "purestorage":
+        if module.params.get("mediator") not in (None, "", "purestorage"):
             res = patch_with_context(
                 array,
                 "patch_pods",
@@ -744,20 +750,24 @@ def update_pod(module, array):
                     module,
                     f"Failed to set failover preference for pod {module.params['name']}",
                 )
-    if current_config.mediator != module.params["mediator"]:
-        changed = True
-        if not module.check_mode:
+    mediator = module.params.get("mediator")
+    if mediator and current_config.mediator != mediator:
+        if module.check_mode:
+            changed = True
+        else:
             res = patch_with_context(
                 array,
                 "patch_pods",
                 CONTEXT_VERSION,
                 module,
                 names=[module.params["name"]],
-                pod=PodPatch(mediator=module.params["mediator"]),
+                pod=PodPatch(mediator=mediator),
             )
-            if res.status_code != 200:
+            if res.status_code == 200:
+                changed = True
+            else:
                 module.warn(
-                    f"Failed to communicate with mediator {module.params['mediator']}. Setting unchanged. Error: {res.errors[0].message}"
+                    f"Failed to communicate with mediator {mediator}. Setting unchanged. Error: {res.errors[0].message}"
                 )
     if module.params["promote"] is not None:
         if current_config.array_count > 1:
@@ -792,62 +802,47 @@ def update_pod(module, array):
                 and module.params["promote"]
             ):
                 # Promote a demoted pod
+                undo = module.params["undo"]
+                undo_pods = []
+                if undo is not False:
+                    undo_pods = get_undo_pod(module, array) or []
+                if undo is None and undo_pods:
+                    module.fail_json(
+                        msg=f"Pod {module.params['name']} has undo-demote pod(s) "
+                        f"{', '.join(pod.name for pod in undo_pods)}. Set undo to true "
+                        "to return the pod to its content at demotion, or to false "
+                        "to promote it with its current content"
+                    )
+                if undo and not undo_pods:
+                    module.fail_json(
+                        msg=f"Pod {module.params['name']} has no undo-demote pod to "
+                        "promote from. Set undo to false, or leave it out, to "
+                        "promote the pod with its current content"
+                    )
                 changed = True
                 if not module.check_mode:
-                    if module.params["undo"] is None:
-                        module.params["undo"] = True
-                    if module.params["undo"]:
-                        undo_pod = get_undo_pod(module, array)
-                        if undo_pod:
-                            if len(undo_pod) == 1:
-                                res = patch_with_context(
-                                    array,
-                                    "patch_pods",
-                                    CONTEXT_VERSION,
-                                    module,
-                                    pod=PodPatch(requested_promotion_state="promoted"),
-                                    names=[module.params["name"]],
-                                    promote_from=undo_pod[0].name,
-                                )
-                            else:
-                                res = patch_with_context(
-                                    array,
-                                    "patch_pods",
-                                    CONTEXT_VERSION,
-                                    module,
-                                    pod=PodPatch(requested_promotion_state="promoted"),
-                                    names=[module.params["name"]],
-                                    promote_from=undo_pod[-1].name,
-                                )
-                                module.warn(
-                                    f"undo-demote pod(s) remaining for {module.params['name']}. Consider eradicating."
-                                )
-                            check_response(
-                                res,
-                                module,
-                                f"Failed to promote pod {module.params['name']}",
-                            )
-                        else:
-                            # No undo-demote pod found, but undo=True was requested
-                            # Cannot promote without undo-demote pod when undo=True
-                            changed = False
+                    promote_from = {}
+                    if undo:
+                        # The newest undo-demote pod is the last demotion
+                        promote_from["promote_from"] = undo_pods[-1].name
+                        if len(undo_pods) > 1:
                             module.warn(
-                                f"undo-demote pod(s) missing for {module.params['name']}. Check use of `undo` parameter."
+                                f"undo-demote pod(s) remaining for {module.params['name']}. Consider eradicating."
                             )
-                    else:
-                        res = patch_with_context(
-                            array,
-                            "patch_pods",
-                            CONTEXT_VERSION,
-                            module,
-                            names=[module.params["name"]],
-                            pod=PodPatch(requested_promotion_state="promoted"),
-                        )
-                        check_response(
-                            res,
-                            module,
-                            f"Failed to promote pod {module.params['name']}",
-                        )
+                    res = patch_with_context(
+                        array,
+                        "patch_pods",
+                        CONTEXT_VERSION,
+                        module,
+                        pod=PodPatch(requested_promotion_state="promoted"),
+                        names=[module.params["name"]],
+                        **promote_from,
+                    )
+                    check_response(
+                        res,
+                        module,
+                        f"Failed to promote pod {module.params['name']}",
+                    )
             elif (
                 current_config.promotion_status != "demoted"
                 and not module.params["promote"]
@@ -1185,7 +1180,7 @@ def main():
             realm=dict(type="str"),
             stretch=dict(type="str"),
             target=dict(type="str"),
-            mediator=dict(type="str", default="purestorage"),
+            mediator=dict(type="str"),
             failover=dict(type="list", elements="str"),
             promote=dict(type="bool"),
             undo=dict(type="bool"),
