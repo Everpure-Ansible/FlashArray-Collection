@@ -230,9 +230,9 @@ class TestDeleteNtp:
         mock_array_obj.ntp_servers = ["ntp1.example.com"]
         mock_get_with_context.return_value = Mock(items=[mock_array_obj])
 
-        delete_ntp(mock_module, mock_array)
-
-        mock_module.exit_json.assert_called_once_with(changed=True)
+        assert delete_ntp(mock_module, mock_array) is True
+        # Only the read: nothing is written in check mode
+        mock_get_with_context.assert_called_once()
 
     @patch("plugins.modules.purefa_ntp.get_with_context")
     def test_delete_ntp_no_servers(self, mock_get_with_context):
@@ -246,9 +246,7 @@ class TestDeleteNtp:
         mock_array_obj.ntp_servers = []
         mock_get_with_context.return_value = Mock(items=[mock_array_obj])
 
-        delete_ntp(mock_module, mock_array)
-
-        mock_module.exit_json.assert_called_once_with(changed=False)
+        assert delete_ntp(mock_module, mock_array) is False
 
 
 class TestNtpTest:
@@ -347,10 +345,9 @@ class TestCreateNtp:
         }
         mock_array = Mock()
 
-        create_ntp(mock_module, mock_array)
-
         # In check mode, always returns changed=True without making API calls
-        mock_module.exit_json.assert_called_once_with(changed=True)
+        assert create_ntp(mock_module, mock_array) is True
+        mock_array.patch_arrays.assert_not_called()
 
     @patch("plugins.modules.purefa_ntp.check_response")
     @patch("plugins.modules.purefa_ntp.get_with_context")
@@ -365,30 +362,8 @@ class TestCreateNtp:
         mock_array = Mock()
         mock_get_with_context.return_value = Mock(status_code=200)
 
-        create_ntp(mock_module, mock_array)
+        assert create_ntp(mock_module, mock_array) is True
 
-        mock_get_with_context.assert_called_once()
-        mock_module.exit_json.assert_called_once_with(changed=True)
-
-    @patch("plugins.modules.purefa_ntp.check_response")
-    @patch("plugins.modules.purefa_ntp.get_with_context")
-    def test_create_ntp_defaults_to_pool(
-        self, mock_get_with_context, mock_check_response
-    ):
-        """Test create_ntp uses default pool when no servers provided"""
-        mock_module = Mock()
-        mock_module.check_mode = False
-        mock_module.params = {
-            "context": "",
-            "ntp_servers": None,
-        }
-        mock_array = Mock()
-        mock_get_with_context.return_value = Mock(status_code=200)
-
-        create_ntp(mock_module, mock_array)
-
-        # Check that default was set
-        assert mock_module.params["ntp_servers"] == ["0.pool.ntp.org"]
         mock_get_with_context.assert_called_once()
 
 
@@ -407,10 +382,9 @@ class TestDeleteNtpSuccess:
         mock_array_obj.ntp_servers = ["ntp1.example.com"]
         mock_get_with_context.return_value = Mock(items=[mock_array_obj])
 
-        delete_ntp(mock_module, mock_array)
+        assert delete_ntp(mock_module, mock_array) is True
 
         assert mock_get_with_context.call_count == 2
-        mock_module.exit_json.assert_called_once_with(changed=True)
 
 
 class TestUpdateNtpKey:
@@ -425,9 +399,8 @@ class TestUpdateNtpKey:
         mock_array_obj = Mock(spec=[])  # No ntp_symmetric_key attribute
         mock_get_with_context.return_value = Mock(items=[mock_array_obj])
 
-        update_ntp_key(mock_module, mock_array)
-
-        mock_module.exit_json.assert_called_once_with(changed=False)
+        assert update_ntp_key(mock_module, mock_array) is False
+        mock_get_with_context.assert_called_once()
 
     @patch("plugins.modules.purefa_ntp.check_response")
     @patch("plugins.modules.purefa_ntp.get_with_context")
@@ -436,16 +409,46 @@ class TestUpdateNtpKey:
     ):
         """Test update_ntp_key with valid HEX key"""
         mock_module = Mock()
+        mock_module.check_mode = False
         mock_module.params = {"ntp_key": "0123456789ABCDEF", "context": ""}
         mock_array = Mock()
         mock_array_obj = Mock()
         mock_array_obj.ntp_symmetric_key = None
         mock_get_with_context.return_value = Mock(items=[mock_array_obj])
 
-        update_ntp_key(mock_module, mock_array)
+        assert update_ntp_key(mock_module, mock_array) is True
 
         assert mock_get_with_context.call_count == 2
-        mock_module.exit_json.assert_called_once_with(changed=True)
+        assert mock_get_with_context.call_args[0][1] == "patch_arrays"
+
+    @patch("plugins.modules.purefa_ntp.get_with_context")
+    def test_update_ntp_key_check_mode_writes_nothing(self, mock_get_with_context):
+        """Check mode reports the key change and sends no PATCH"""
+        mock_module = Mock()
+        mock_module.check_mode = True
+        mock_module.params = {"ntp_key": "0123456789ABCDEF", "context": ""}
+        mock_array_obj = Mock()
+        mock_array_obj.ntp_symmetric_key = None
+        mock_get_with_context.return_value = Mock(items=[mock_array_obj])
+
+        assert update_ntp_key(mock_module, Mock()) is True
+
+        mock_get_with_context.assert_called_once()
+        assert mock_get_with_context.call_args[0][1] == "get_arrays"
+
+    @patch("plugins.modules.purefa_ntp.get_with_context")
+    def test_update_ntp_key_check_mode_removal(self, mock_get_with_context):
+        """Removing an existing key in check mode is a change and no PATCH"""
+        mock_module = Mock()
+        mock_module.check_mode = True
+        mock_module.params = {"ntp_key": "", "context": ""}
+        mock_array_obj = Mock()
+        mock_array_obj.ntp_symmetric_key = "****"
+        mock_get_with_context.return_value = Mock(items=[mock_array_obj])
+
+        assert update_ntp_key(mock_module, Mock()) is True
+
+        mock_get_with_context.assert_called_once()
 
     @patch("plugins.modules.purefa_ntp.get_with_context")
     def test_update_ntp_key_ascii_too_long(self, mock_get_with_context):
@@ -465,3 +468,85 @@ class TestUpdateNtpKey:
             update_ntp_key(mock_module, mock_array)
 
         mock_module.fail_json.assert_called_once()
+
+
+class TestMainServersAndKey:
+    """Servers and key are applied in the same run"""
+
+    def _run(self, params, current_servers, rest="2.38"):
+        from packaging.version import Version
+
+        mock_module = Mock()
+        mock_module.params = dict({"context": ""}, **params)
+        mock_module.fail_json.side_effect = SystemExit(1)
+        mock_array, arrays_response = _physical_array(current_servers)
+        mock_array.get_rest_version.return_value = rest
+        with patch("plugins.modules.purefa_ntp.AnsibleModule") as ansible_module, patch(
+            "plugins.modules.purefa_ntp.get_array", return_value=mock_array
+        ), patch(
+            "plugins.modules.purefa_ntp.get_with_context", return_value=arrays_response
+        ), patch(
+            "plugins.modules.purefa_ntp.LooseVersion", side_effect=Version
+        ), patch(
+            "plugins.modules.purefa_ntp.create_ntp", return_value=True
+        ) as create, patch(
+            "plugins.modules.purefa_ntp.delete_ntp", return_value=True
+        ) as delete, patch(
+            "plugins.modules.purefa_ntp.update_ntp_key", return_value=True
+        ) as key:
+            ansible_module.return_value = mock_module
+            try:
+                main()
+            except SystemExit:
+                pass
+        return mock_module, create, delete, key
+
+    def test_key_only_leaves_the_servers_alone(self):
+        """A task that gives only the key does not reset the server list"""
+        module, create, delete, key = self._run(
+            {"state": "present", "ntp_servers": None, "ntp_key": "abc"},
+            ["ntp1.example.com"],
+        )
+
+        create.assert_not_called()
+        delete.assert_not_called()
+        key.assert_called_once()
+        assert module.params["ntp_servers"] is None
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_servers_and_key_in_one_run(self):
+        """A changed server list and a key are both applied"""
+        module, create, _delete, key = self._run(
+            {"state": "present", "ntp_servers": ["ntp2.example.com"], "ntp_key": "abc"},
+            ["ntp1.example.com"],
+        )
+
+        create.assert_called_once()
+        key.assert_called_once()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_absent_processes_the_key(self):
+        """state=absent removes the servers and still handles the key"""
+        module, create, delete, key = self._run(
+            {"state": "absent", "ntp_servers": None, "ntp_key": ""},
+            ["ntp1.example.com"],
+        )
+
+        create.assert_not_called()
+        delete.assert_called_once()
+        key.assert_called_once()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_key_on_old_rest_fails_before_any_write(self):
+        """The version check comes before the servers are touched"""
+        module, create, delete, key = self._run(
+            {"state": "present", "ntp_servers": ["ntp2.example.com"], "ntp_key": "abc"},
+            ["ntp1.example.com"],
+            rest="2.20",
+        )
+
+        module.fail_json.assert_called_once_with(
+            msg="REST API does not support setting NTP Symmetric Key"
+        )
+        create.assert_not_called()
+        key.assert_not_called()

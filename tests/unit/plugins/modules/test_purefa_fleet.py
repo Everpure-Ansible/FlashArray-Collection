@@ -213,7 +213,10 @@ class TestAddFleetMembers:
         mock_module.fail_json.assert_called_once()
         assert "missing required arguments" in mock_module.fail_json.call_args[1]["msg"]
 
-    def test_add_fleet_members_key_generation_failed(self):
+    @patch("plugins.modules.purefa_fleet.flasharray")
+    @patch("plugins.modules.purefa_fleet.HAS_DISTRO", False)
+    @patch("plugins.modules.purefa_fleet.HAS_URLLIB3", False)
+    def test_add_fleet_members_key_generation_failed(self, mock_flasharray):
         """Test add_fleet_members fails when fleet key generation fails"""
         import pytest
         from plugins.modules.purefa_fleet import add_fleet_members
@@ -224,10 +227,14 @@ class TestAddFleetMembers:
             "name": "test-fleet",
             "member_url": "https://array.example.com",
             "member_api": "fake-api-token",
+            "disable_warnings": False,
         }
         mock_module.fail_json.side_effect = SystemExit(1)
         mock_array = Mock()
         mock_array.get_rest_version.return_value = "2.38"
+        mock_array.get_fleets_members.return_value = Mock(items=[])
+        remote = mock_flasharray.Client.return_value
+        remote.get_arrays.return_value = Mock(items=[Mock()])
         mock_error = Mock()
         mock_error.message = "Key generation failed"
         mock_array.post_fleets_fleet_key.return_value = Mock(
@@ -880,3 +887,61 @@ class TestFleetDispatch:
         assert started[0].call_args[1]["mutually_exclusive"] == [
             ["rename", "member_url"]
         ]
+
+
+class TestAddFleetMembersKey:
+    """A fleet key is made only when a member is about to join"""
+
+    def _run(self, check_mode, already_member):
+        from plugins.modules.purefa_fleet import add_fleet_members
+
+        mock_module = Mock()
+        mock_module.check_mode = check_mode
+        mock_module.params = {
+            "name": "test-fleet",
+            "member_url": "https://array.example.com",
+            "member_api": "fake-api-token",
+            "disable_warnings": False,
+        }
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.38"
+        joined = Mock()
+        joined.member.name = "member1"
+        mock_array.get_fleets_members.return_value = Mock(
+            items=[joined] if already_member else []
+        )
+        mock_array.post_fleets_fleet_key.return_value = Mock(
+            status_code=200, items=[Mock(fleet_key="key")]
+        )
+        remote_array = Mock()
+        remote_array.name = "member1"
+        with patch("plugins.modules.purefa_fleet.flasharray") as mock_flasharray, patch(
+            "plugins.modules.purefa_fleet.HAS_DISTRO", False
+        ), patch("plugins.modules.purefa_fleet.HAS_URLLIB3", False), patch(
+            "plugins.modules.purefa_fleet.check_response"
+        ):
+            remote = mock_flasharray.Client.return_value
+            remote.get_arrays.return_value = Mock(items=[remote_array])
+            add_fleet_members(mock_module, mock_array)
+        return mock_module, mock_array, remote
+
+    def test_check_mode_makes_no_key(self):
+        module, array, remote = self._run(True, False)
+
+        array.post_fleets_fleet_key.assert_not_called()
+        remote.post_fleets_members.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_existing_member_makes_no_key(self):
+        module, array, remote = self._run(False, True)
+
+        array.post_fleets_fleet_key.assert_not_called()
+        remote.post_fleets_members.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_new_member_gets_a_key_then_joins(self):
+        module, array, remote = self._run(False, False)
+
+        array.post_fleets_fleet_key.assert_called_once()
+        remote.post_fleets_members.assert_called_once()
+        module.exit_json.assert_called_once_with(changed=True)

@@ -2413,29 +2413,32 @@ def update_policy(module, array, api_version, all_squash):
                             "6.3.3",
                         )
                         changed_rule = True
-                        res = patch_with_context(
-                            array,
-                            "patch_policies_quota_rules",
-                            CONTEXT_VERSION,
-                            module,
-                            policy_names=[module.params["name"]],
-                            ignore_usage=module.params["ignore_usage"],
-                            names=[module.params["rule_name"]],
-                            rules=PolicyRuleQuotaPatch(
-                                rules=[
-                                    PolicyrulequotapatchRules(
-                                        enforced=new_rule_config["enforced"],
-                                        quota_limit=new_rule_config["quota"],
-                                        notifications=new_rule_config["notifications"],
-                                    )
-                                ]
-                            ),
-                        )
-                        check_response(
-                            res,
-                            module,
-                            f"Updating rule {module.params['rule_name']} for quota {module.params['name']}",
-                        )
+                        if not module.check_mode:
+                            res = patch_with_context(
+                                array,
+                                "patch_policies_quota_rules",
+                                CONTEXT_VERSION,
+                                module,
+                                policy_names=[module.params["name"]],
+                                ignore_usage=module.params["ignore_usage"],
+                                names=[module.params["rule_name"]],
+                                rules=PolicyRuleQuotaPatch(
+                                    rules=[
+                                        PolicyrulequotapatchRules(
+                                            enforced=new_rule_config["enforced"],
+                                            quota_limit=new_rule_config["quota"],
+                                            notifications=new_rule_config[
+                                                "notifications"
+                                            ],
+                                        )
+                                    ]
+                                ),
+                            )
+                            check_response(
+                                res,
+                                module,
+                                f"Updating rule {module.params['rule_name']} for quota {module.params['name']}",
+                            )
                 else:
                     one_enforced = False
                     for check_rule in current_rules:

@@ -1322,19 +1322,20 @@ def update_volume(module, array):
         new_pgs = list(filter(lambda x: x not in pgs_now, module.params["add_to_pgs"]))
         if new_pgs:
             changed = True
-            res = post_with_context(
-                array,
-                "post_volumes_protection_groups",
-                CONTEXT_API_VERSION,
-                module,
-                member_names=[module.params["name"]],
-                group_names=new_pgs,
-            )
-            check_response(
-                res,
-                module,
-                f"Failed to add volume {module.params['name']} to new PGs {new_pgs}",
-            )
+            if not module.check_mode:
+                res = post_with_context(
+                    array,
+                    "post_volumes_protection_groups",
+                    CONTEXT_API_VERSION,
+                    module,
+                    member_names=[module.params["name"]],
+                    group_names=new_pgs,
+                )
+                check_response(
+                    res,
+                    module,
+                    f"Failed to add volume {module.params['name']} to new PGs {new_pgs}",
+                )
     module.exit_json(
         changed=changed, volume=_volfact(module, array, module.params["name"])
     )

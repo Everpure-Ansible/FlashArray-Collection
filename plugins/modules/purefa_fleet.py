@@ -172,13 +172,6 @@ def add_fleet_members(module, array):
     api_version = array.get_rest_version()
     if not module.params["member_url"] and not module.params["member_api"]:
         module.fail_json(msg="missing required arguments: member_api, member_url")
-    res = array.post_fleets_fleet_key()
-    if res.status_code == 200:
-        fleet_key = list(res.items)[0].fleet_key
-    else:
-        module.fail_json(
-            msg="Fleet key generation failed. Error: {0}".format(res.errors[0].message)
-        )
     if HAS_URLLIB3 and module.params["disable_warnings"]:
         urllib3.disable_warnings()
     if HAS_DISTRO:
@@ -224,6 +217,17 @@ def add_fleet_members(module, array):
     if not existing:
         changed = True
         if not module.check_mode:
+            # A new key invalidates the earlier ones, so one is made only
+            # when a member is about to join
+            res = array.post_fleets_fleet_key()
+            if res.status_code == 200:
+                fleet_key = list(res.items)[0].fleet_key
+            else:
+                module.fail_json(
+                    msg="Fleet key generation failed. Error: {0}".format(
+                        res.errors[0].message
+                    )
+                )
             res = remote_system.post_fleets_members(
                 fleet_names=[module.params["name"]],
                 members=FleetMemberPost(

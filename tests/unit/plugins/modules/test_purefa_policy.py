@@ -5460,3 +5460,61 @@ class TestPolicyDispatch:
         )
         assert "rename" in module.fail_json.call_args[1]["msg"]
         calls["rename_policy"].assert_not_called()
+
+
+class TestQuotaRuleCheckMode:
+    """A quota rule named by rule_name is not modified in check mode"""
+
+    @patch("plugins.modules.purefa_policy.check_response")
+    @patch("plugins.modules.purefa_policy.patch_with_context")
+    @patch("plugins.modules.purefa_policy.get_with_context")
+    @patch("plugins.modules.purefa_policy.LooseVersion", side_effect=LooseVersion)
+    @patch("plugins.modules.purefa_policy.PolicyRuleQuotaPatch")
+    @patch("plugins.modules.purefa_policy.PolicyrulequotapatchRules")
+    @patch("plugins.modules.purefa_policy.human_to_bytes")
+    def test_rule_modify_in_check_mode(
+        self,
+        mock_human,
+        mock_rules,
+        mock_rule_patch,
+        mock_lv,
+        mock_get,
+        mock_patch,
+        mock_check,
+    ):
+        mock_human.return_value = 200 * 1024 * 1024 * 1024
+
+        mock_module = Mock()
+        mock_module.params = {
+            "name": "quota_policy",
+            "policy": "quota",
+            "enabled": True,
+            "quota_limit": "200G",
+            "quota_enforced": True,
+            "quota_notifications": ["none"],
+            "directory": None,
+            "ignore_usage": False,
+            "rule_name": "rule1",
+            "context": "",
+        }
+        mock_module.check_mode = True
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.38"
+
+        mock_policy = Mock()
+        mock_policy.enabled = True
+        mock_rule_item = Mock()
+        mock_rule_item.name = "rule1"
+        mock_rule_item.quota_limit = 100 * 1024 * 1024 * 1024
+        mock_rule_item.enforced = True
+        mock_rule_item.notifications = "none"
+        mock_get.side_effect = [
+            Mock(status_code=200, items=[mock_policy]),
+            Mock(status_code=200, items=[mock_rule_item]),
+            Mock(status_code=200, items=[mock_rule_item]),
+        ]
+
+        update_policy(mock_module, mock_array, "2.38", False)
+
+        mock_patch.assert_not_called()
+        mock_module.exit_json.assert_called_once_with(changed=True)

@@ -39,7 +39,8 @@ options:
       No validation is performed for FQDNs.
     - If more than 4 servers are provided, only the first 4 unique
       nameservers will be used.
-    - if no servers are given a default of I(0.pool.ntp.org) will be used.
+    - if no servers are given a default of I(0.pool.ntp.org) will be used,
+      unless only I(ntp_key) is given, which leaves the servers as they are.
   ntp_key:
     type: str
     description:
@@ -47,6 +48,7 @@ options:
     - If it is an ASCII string, it cannot contain the character "#"
       and cannot be longer than 20 characters.
     - If it is a hex-encoded string, it cannot be longer than 64 characters.
+    - Use an empty string to remove the key.
     - Setting this parameter is not idempotent.
     version_added: "1.22.0"
   context:
@@ -170,29 +172,25 @@ def test_ntp(module, array):
 
 
 def delete_ntp(module, array):
-    """Delete NTP Servers"""
-    changed = False
+    """Delete NTP Servers, returning whether anything changes"""
     array_list = get_with_context(array, "get_arrays", CONTEXT_API_VERSION, module)
-    if list(array_list.items)[0].ntp_servers != []:
-        changed = True
-        if not module.check_mode:
-            res = get_with_context(
-                array,
-                "patch_arrays",
-                CONTEXT_API_VERSION,
-                module,
-                array=Arrays(ntp_servers=[]),
-            )
-            check_response(res, module, "Deletion of NTP servers")
-    module.exit_json(changed=changed)
+    if list(array_list.items)[0].ntp_servers == []:
+        return False
+    if not module.check_mode:
+        res = get_with_context(
+            array,
+            "patch_arrays",
+            CONTEXT_API_VERSION,
+            module,
+            array=Arrays(ntp_servers=[]),
+        )
+        check_response(res, module, "Deletion of NTP servers")
+    return True
 
 
 def create_ntp(module, array):
-    """Set NTP Servers"""
-    changed = True
+    """Set NTP Servers, returning whether anything changes"""
     if not module.check_mode:
-        if not module.params["ntp_servers"]:
-            module.params["ntp_servers"] = ["0.pool.ntp.org"]
         res = get_with_context(
             array,
             "patch_arrays",
@@ -201,45 +199,39 @@ def create_ntp(module, array):
             array=Arrays(ntp_servers=module.params["ntp_servers"][0:4]),
         )
         check_response(res, module, "Update of NTP servers")
-    module.exit_json(changed=changed)
+    return True
 
 
 def update_ntp_key(module, array):
-    """Update NTP Symmetric Key"""
+    """Update NTP Symmetric Key, returning whether anything changes"""
+    ntp_key = module.params["ntp_key"]
     array_list = get_with_context(array, "get_arrays", CONTEXT_API_VERSION, module)
-    if module.params["ntp_key"] == "" and not getattr(
+    if ntp_key == "" and not getattr(
         list(array_list.items)[0], "ntp_symmetric_key", None
     ):
-        changed = False
-    else:
-        try:
-            int(module.params["ntp_key"], 16)
-            if len(module.params["ntp_key"]) > 64:
-                module.fail_json(msg="HEX string cannot be longer than 64 characters")
-        except ValueError:
-            if len(module.params["ntp_key"]) > 20:
-                module.fail_json(msg="ASCII string cannot be longer than 20 characters")
-            if "#" in module.params["ntp_key"]:
-                module.fail_json(msg="ASCII string cannot contain # character")
-            if not all(ord(c) < 128 for c in module.params["ntp_key"]):
-                module.fail_json(msg="NTP key is non-ASCII")
-        changed = True
+        return False
+    try:
+        int(ntp_key, 16)
+        if len(ntp_key) > 64:
+            module.fail_json(msg="HEX string cannot be longer than 64 characters")
+    except ValueError:
+        if len(ntp_key) > 20:
+            module.fail_json(msg="ASCII string cannot be longer than 20 characters")
+        if "#" in ntp_key:
+            module.fail_json(msg="ASCII string cannot contain # character")
+        if not all(ord(c) < 128 for c in ntp_key):
+            module.fail_json(msg="NTP key is non-ASCII")
+    # The key reads back masked, so a key that is given always counts as a change
+    if not module.check_mode:
         res = get_with_context(
             array,
             "patch_arrays",
             CONTEXT_API_VERSION,
             module,
-            array=Arrays(ntp_symmetric_key=module.params["ntp_key"]),
+            array=Arrays(ntp_symmetric_key=ntp_key),
         )
         check_response(res, module, "Failed to update NTP Symmetric Key")
-    module.exit_json(changed=changed)
-
-    if len(module.params["ntp_key"]) > 20:
-        # Must be HEX string is greter than 20 characters
-        try:
-            int(module.params["ntp_key"], 16)
-        except ValueError:
-            module.fail_json(msg="NTP key is not HEX")
+    return True
 
 
 def main():
@@ -265,15 +257,24 @@ def main():
         module.warn("NTP settings are not necessary for a CBS array - ignoring...")
         module.exit_json(changed=False)
 
-    if module.params["state"] == "absent":
-        delete_ntp(module, array)
-    elif module.params["state"] == "test":
+    state = module.params["state"]
+    key_given = module.params.get("ntp_key") is not None
+    if state == "test":
         # Fail if context is set as not supported
         if module.params["context"]:
             module.fail_json(msg="NTP testing is not supported with context")
+        # test_ntp reports the result and exits
         test_ntp(module, array)
-    elif module.params["state"] == "present":
-        # The documented default when no servers are given
+        return
+    if key_given and LooseVersion(KEY_API_VERSION) > LooseVersion(api_version):
+        module.fail_json(msg="REST API does not support setting NTP Symmetric Key")
+
+    changed = False
+    if state == "absent":
+        changed = delete_ntp(module, array)
+    elif module.params["ntp_servers"] or not key_given:
+        # The documented default when no servers are given. A task that
+        # gives only the key leaves the server list alone.
         if not module.params["ntp_servers"]:
             module.params["ntp_servers"] = ["0.pool.ntp.org"]
         module.params["ntp_servers"] = remove(module.params["ntp_servers"])
@@ -281,13 +282,10 @@ def main():
         if sorted(list(array_list.items)[0].ntp_servers) != sorted(
             module.params["ntp_servers"][0:4]
         ):
-            create_ntp(module, array)
-    if module.params["ntp_key"] or module.params["ntp_key"] == "":
-        if LooseVersion(KEY_API_VERSION) > LooseVersion(api_version):
-            module.fail_json(msg="REST API does not support setting NTP Symmetric Key")
-        else:
-            update_ntp_key(module, array)
-    module.exit_json(changed=False)
+            changed = create_ntp(module, array)
+    if key_given:
+        changed = update_ntp_key(module, array) or changed
+    module.exit_json(changed=changed)
 
 
 if __name__ == "__main__":

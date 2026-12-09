@@ -408,38 +408,40 @@ def update_schedule(module, array, snap_time, repl_time):
                 # Non-day frequency, or clearing at value (snap_at is None)
                 # Send at=-1 to clear the value on the array
                 schedule = SnapshotSchedule(frequency=snap_frequency, at=-1)
-            res = get_with_context(
-                array,
-                "patch_protection_groups",
-                CONTEXT_API_VERSION,
-                module,
-                names=[module.params["name"]],
-                protection_group=ProtectionGroup(snapshot_schedule=schedule),
-            )
-            check_response(
-                res,
-                module,
-                f"Failed to update snap_frequency/at for pgroup {module.params['name']}",
-            )
+            if not module.check_mode:
+                res = get_with_context(
+                    array,
+                    "patch_protection_groups",
+                    CONTEXT_API_VERSION,
+                    module,
+                    names=[module.params["name"]],
+                    protection_group=ProtectionGroup(snapshot_schedule=schedule),
+                )
+                check_response(
+                    res,
+                    module,
+                    f"Failed to update snap_frequency/at for pgroup {module.params['name']}",
+                )
 
         # Patch enabled on its own, for the same reason
         if snap_enabled != current_snap["snap_enabled"]:
             changed = True
-            res = get_with_context(
-                array,
-                "patch_protection_groups",
-                CONTEXT_API_VERSION,
-                module,
-                names=[module.params["name"]],
-                protection_group=ProtectionGroup(
-                    snapshot_schedule=SnapshotSchedule(enabled=snap_enabled)
-                ),
-            )
-            check_response(
-                res,
-                module,
-                f"Failed to update snap_enabled for pgroup {module.params['name']}",
-            )
+            if not module.check_mode:
+                res = get_with_context(
+                    array,
+                    "patch_protection_groups",
+                    CONTEXT_API_VERSION,
+                    module,
+                    names=[module.params["name"]],
+                    protection_group=ProtectionGroup(
+                        snapshot_schedule=SnapshotSchedule(enabled=snap_enabled)
+                    ),
+                )
+                check_response(
+                    res,
+                    module,
+                    f"Failed to update snap_enabled for pgroup {module.params['name']}",
+                )
 
         # Patch retention separately
         if (
@@ -448,23 +450,24 @@ def update_schedule(module, array, snap_time, repl_time):
             or all_for != current_snap["all_for"]
         ):
             changed = True
-            res = get_with_context(
-                array,
-                "patch_protection_groups",
-                CONTEXT_API_VERSION,
-                module,
-                names=[module.params["name"]],
-                protection_group=ProtectionGroup(
-                    source_retention=RetentionPolicy(
-                        days=days, per_day=per_day, all_for_sec=all_for
-                    )
-                ),
-            )
-            check_response(
-                res,
-                module,
-                f"Failed to update snapshot retention for pgroup {module.params['name']}",
-            )
+            if not module.check_mode:
+                res = get_with_context(
+                    array,
+                    "patch_protection_groups",
+                    CONTEXT_API_VERSION,
+                    module,
+                    names=[module.params["name"]],
+                    protection_group=ProtectionGroup(
+                        source_retention=RetentionPolicy(
+                            days=days, per_day=per_day, all_for_sec=all_for
+                        )
+                    ),
+                )
+                check_response(
+                    res,
+                    module,
+                    f"Failed to update snapshot retention for pgroup {module.params['name']}",
+                )
 
     # Replication schedule
     else:
@@ -541,38 +544,42 @@ def update_schedule(module, array, snap_time, repl_time):
                 # Non-day frequency, or clearing at value (replicate_at is None)
                 # Send at=-1 to clear the value on the array
                 schedule = ReplicationSchedule(frequency=replicate_frequency, at=-1)
-            res = get_with_context(
-                array,
-                "patch_protection_groups",
-                CONTEXT_API_VERSION,
-                module,
-                names=[module.params["name"]],
-                protection_group=ProtectionGroup(replication_schedule=schedule),
-            )
-            check_response(
-                res,
-                module,
-                f"Failed to update replicate_frequency/at for pgroup {module.params['name']}",
-            )
+            if not module.check_mode:
+                res = get_with_context(
+                    array,
+                    "patch_protection_groups",
+                    CONTEXT_API_VERSION,
+                    module,
+                    names=[module.params["name"]],
+                    protection_group=ProtectionGroup(replication_schedule=schedule),
+                )
+                check_response(
+                    res,
+                    module,
+                    f"Failed to update replicate_frequency/at for pgroup {module.params['name']}",
+                )
 
         # Patch enabled on its own, for the same reason
         if replicate_enabled != current_repl["replicate_enabled"]:
             changed = True
-            res = get_with_context(
-                array,
-                "patch_protection_groups",
-                CONTEXT_API_VERSION,
-                module,
-                names=[module.params["name"]],
-                protection_group=ProtectionGroup(
-                    replication_schedule=ReplicationSchedule(enabled=replicate_enabled)
-                ),
-            )
-            check_response(
-                res,
-                module,
-                f"Failed to update replicate_enabled for pgroup {module.params['name']}",
-            )
+            if not module.check_mode:
+                res = get_with_context(
+                    array,
+                    "patch_protection_groups",
+                    CONTEXT_API_VERSION,
+                    module,
+                    names=[module.params["name"]],
+                    protection_group=ProtectionGroup(
+                        replication_schedule=ReplicationSchedule(
+                            enabled=replicate_enabled
+                        )
+                    ),
+                )
+                check_response(
+                    res,
+                    module,
+                    f"Failed to update replicate_enabled for pgroup {module.params['name']}",
+                )
 
         # Patch blackout separately
         if (
@@ -580,23 +587,24 @@ def update_schedule(module, array, snap_time, repl_time):
             or blackout_end != current_repl["blackout_end"]
         ):
             changed = True
-            res = get_with_context(
-                array,
-                "patch_protection_groups",
-                CONTEXT_API_VERSION,
-                module,
-                names=[module.params["name"]],
-                protection_group=ProtectionGroup(
-                    replication_schedule=ReplicationSchedule(
-                        blackout=TimeWindow(start=blackout_start, end=blackout_end)
-                    )
-                ),
-            )
-            check_response(
-                res,
-                module,
-                f"Failed to update blackout window for pgroup {module.params['name']}",
-            )
+            if not module.check_mode:
+                res = get_with_context(
+                    array,
+                    "patch_protection_groups",
+                    CONTEXT_API_VERSION,
+                    module,
+                    names=[module.params["name"]],
+                    protection_group=ProtectionGroup(
+                        replication_schedule=ReplicationSchedule(
+                            blackout=TimeWindow(start=blackout_start, end=blackout_end)
+                        )
+                    ),
+                )
+                check_response(
+                    res,
+                    module,
+                    f"Failed to update blackout window for pgroup {module.params['name']}",
+                )
 
         # Patch target retention separately
         if (
@@ -605,25 +613,26 @@ def update_schedule(module, array, snap_time, repl_time):
             or target_all_for != current_repl["target_all_for"]
         ):
             changed = True
-            res = get_with_context(
-                array,
-                "patch_protection_groups",
-                CONTEXT_API_VERSION,
-                module,
-                names=[module.params["name"]],
-                protection_group=ProtectionGroup(
-                    target_retention=RetentionPolicy(
-                        days=target_days,
-                        per_day=target_per_day,
-                        all_for_sec=target_all_for,
-                    )
-                ),
-            )
-            check_response(
-                res,
-                module,
-                f"Failed to update replication retention for pgroup {module.params['name']}",
-            )
+            if not module.check_mode:
+                res = get_with_context(
+                    array,
+                    "patch_protection_groups",
+                    CONTEXT_API_VERSION,
+                    module,
+                    names=[module.params["name"]],
+                    protection_group=ProtectionGroup(
+                        target_retention=RetentionPolicy(
+                            days=target_days,
+                            per_day=target_per_day,
+                            all_for_sec=target_all_for,
+                        )
+                    ),
+                )
+                check_response(
+                    res,
+                    module,
+                    f"Failed to update replication retention for pgroup {module.params['name']}",
+                )
 
     module.exit_json(changed=changed)
 
