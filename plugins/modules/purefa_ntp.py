@@ -263,8 +263,8 @@ def main():
         # Fail if context is set as not supported
         if module.params["context"]:
             module.fail_json(msg="NTP testing is not supported with context")
+        # test_ntp reports the result and exits
         test_ntp(module, array)
-        module.exit_json(changed=False)
         return
     if key_given and LooseVersion(KEY_API_VERSION) > LooseVersion(api_version):
         module.fail_json(msg="REST API does not support setting NTP Symmetric Key")
