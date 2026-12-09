@@ -8,6 +8,8 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 import sys
+
+import pytest
 from unittest.mock import Mock, patch, MagicMock
 
 # Mock external dependencies before importing module
@@ -222,6 +224,7 @@ class TestUpdateRole:
         }
         mock_module.check_mode = False
         mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.30"
         mock_patch_with_context.return_value = Mock(status_code=200)
 
         # Mock current role with different values
@@ -403,6 +406,7 @@ class TestUpdateRoleSystemDefined:
         }
         mock_module.check_mode = False
         mock_array = Mock()
+        mock_array.get_rest_version.return_value = "2.30"
 
         # Mock current role with same values
         mock_role = Mock()
@@ -481,79 +485,6 @@ class TestAccessPolicy:
         assert "management_access_policies" in model_kwargs
         assert "role" not in model_kwargs
         mock_module.exit_json.assert_called_once_with(changed=True)
-
-    @patch("plugins.modules.purefa_dsrole.check_response")
-    @patch("plugins.modules.purefa_dsrole.patch_with_context")
-    @patch("plugins.modules.purefa_dsrole.get_with_context")
-    @patch("plugins.modules.purefa_dsrole.DirectoryServiceRole")
-    def test_update_role_access_policy_change(
-        self, mock_ds_model, mock_get, mock_patch, mock_check_response
-    ):
-        """update_role patches management_access_policies when the policy changes"""
-        import pytest
-
-        mock_module = Mock()
-        mock_module.params = {
-            "name": "realm-admins",
-            "context": "",
-            "state": "present",
-            "group": "realmadmins",
-            "group_base": "OU=PureGroups,OU=RealmAdmins",
-            "role": None,
-            "access_policy": "my-realm-policy",
-        }
-        mock_module.check_mode = False
-        mock_module.exit_json.side_effect = SystemExit(0)
-        mock_array = Mock()
-        existing = Mock()
-        existing.group = "realmadmins"
-        existing.group_base = "OU=PureGroups,OU=RealmAdmins"
-        old_policy = Mock()
-        old_policy.name = "old-policy"
-        existing.management_access_policies = [old_policy]
-        mock_get.return_value = Mock(items=[existing])
-        mock_patch.return_value = Mock(status_code=200)
-
-        with pytest.raises(SystemExit):
-            update_role(mock_module, mock_array)
-
-        mock_patch.assert_called_once()
-        model_kwargs = mock_ds_model.call_args.kwargs
-        assert "management_access_policies" in model_kwargs
-        mock_module.exit_json.assert_called_once_with(changed=True)
-
-    @patch("plugins.modules.purefa_dsrole.patch_with_context")
-    @patch("plugins.modules.purefa_dsrole.get_with_context")
-    def test_update_role_access_policy_no_change(self, mock_get, mock_patch):
-        """update_role is idempotent when the policy already matches"""
-        import pytest
-
-        mock_module = Mock()
-        mock_module.params = {
-            "name": "realm-admins",
-            "context": "",
-            "state": "present",
-            "group": "realmadmins",
-            "group_base": "OU=PureGroups,OU=RealmAdmins",
-            "role": None,
-            "access_policy": "my-realm-policy",
-        }
-        mock_module.check_mode = False
-        mock_module.exit_json.side_effect = SystemExit(0)
-        mock_array = Mock()
-        existing = Mock()
-        existing.group = "realmadmins"
-        existing.group_base = "OU=PureGroups,OU=RealmAdmins"
-        current_policy = Mock()
-        current_policy.name = "my-realm-policy"
-        existing.management_access_policies = [current_policy]
-        mock_get.return_value = Mock(items=[existing])
-
-        with pytest.raises(SystemExit):
-            update_role(mock_module, mock_array)
-
-        mock_patch.assert_not_called()
-        mock_module.exit_json.assert_called_once_with(changed=False)
 
 
 class TestRepeatedAbsent:
@@ -637,3 +568,228 @@ class TestRepeatedAbsent:
         main()
 
         mock_delete_role.assert_called_once_with(mock_module, mock_array)
+
+
+POST_BINDING = "post_directory_services_roles_policies_management_access"
+DELETE_BINDING = "delete_directory_services_roles_policies_management_access"
+
+
+class TestBindingChange:
+    """The role or access policy of an existing mapping"""
+
+    def _update(
+        self,
+        params,
+        policies,
+        rest="2.38",
+        check_mode=False,
+        current_role="readonly",
+        role_object_policies=None,
+    ):
+        mock_module = Mock()
+        mock_module.check_mode = check_mode
+        mock_module.params = {
+            "name": "realm-admins",
+            "context": "",
+            "state": "present",
+            "group": None,
+            "group_base": None,
+            "role": None,
+            "access_policy": None,
+        }
+        mock_module.params.update(params)
+        mock_module.fail_json.side_effect = SystemExit(1)
+        mock_array = Mock()
+        mock_array.get_rest_version.return_value = rest
+        local = Mock()
+        local.name = "array-one"
+        mock_array.get_arrays.return_value = Mock(items=[local])
+        existing = Mock()
+        existing.group = "realmadmins"
+        existing.group_base = "OU=Realm"
+        existing.role.name = current_role
+        bound = []
+        for policy_name in role_object_policies or []:
+            reference = Mock()
+            reference.name = policy_name
+            bound.append(reference)
+        existing.management_access_policies = bound
+        members = []
+        for policy_name in policies:
+            member = Mock()
+            member.policy.name = policy_name
+            members.append(member)
+        getattr(mock_array, "get_" + POST_BINDING[5:]).return_value = Mock(
+            status_code=200, items=members
+        )
+        with patch(
+            "plugins.modules.purefa_dsrole.get_with_context",
+            return_value=Mock(status_code=200, items=[existing]),
+        ), patch(
+            "plugins.modules.purefa_dsrole.patch_with_context",
+            return_value=Mock(status_code=200),
+        ) as mock_patch, patch(
+            "plugins.modules.purefa_dsrole.check_response"
+        ), patch(
+            "plugins.modules.purefa_dsrole.DirectoryServiceRole"
+        ) as mock_model:
+            try:
+                update_role(mock_module, mock_array)
+            except SystemExit:
+                pass
+        return mock_module, mock_array, mock_patch, mock_model
+
+    @staticmethod
+    def _calls(mock_array):
+        return [
+            call[0]
+            for call in mock_array.mock_calls
+            if call[0] in (POST_BINDING, DELETE_BINDING)
+        ]
+
+    def test_policy_to_policy(self):
+        module, array, mock_patch, _model = self._update(
+            {"access_policy": "new-policy"}, ["old-policy"]
+        )
+
+        # attached before the old one is detached
+        assert self._calls(array) == [POST_BINDING, DELETE_BINDING]
+        post = getattr(array, POST_BINDING).call_args[1]
+        assert post["member_names"] == ["realm-admins"]
+        delete = getattr(array, DELETE_BINDING).call_args[1]
+        assert delete == {
+            "member_names": ["realm-admins"],
+            "policy_names": ["old-policy"],
+        }
+        mock_patch.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_role_to_policy(self):
+        module, array, _patch, _model = self._update(
+            {"access_policy": "my-policy"}, ["readonly"]
+        )
+
+        assert self._calls(array) == [POST_BINDING, DELETE_BINDING]
+        assert getattr(array, DELETE_BINDING).call_args[1]["policy_names"] == [
+            "readonly"
+        ]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_policy_to_role(self):
+        module, array, _patch, _model = self._update(
+            {"role": "ops_admin"}, ["my-policy"]
+        )
+
+        assert self._calls(array) == [POST_BINDING, DELETE_BINDING]
+        assert getattr(array, DELETE_BINDING).call_args[1]["policy_names"] == [
+            "my-policy"
+        ]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_same_binding_is_no_change(self):
+        module, array, mock_patch, _model = self._update(
+            {"access_policy": "my-policy"}, ["my-policy"]
+        )
+
+        assert self._calls(array) == []
+        mock_patch.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_change_in_check_mode(self):
+        module, array, mock_patch, _model = self._update(
+            {"access_policy": "new-policy"}, ["old-policy"], check_mode=True
+        )
+
+        assert self._calls(array) == []
+        mock_patch.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_other_policies_are_detached(self):
+        module, array, _patch, _model = self._update(
+            {"access_policy": "my-policy"}, ["my-policy", "left-over"]
+        )
+
+        assert self._calls(array) == [DELETE_BINDING]
+        assert getattr(array, DELETE_BINDING).call_args[1]["policy_names"] == [
+            "left-over"
+        ]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_group_change_only(self):
+        module, array, mock_patch, mock_model = self._update(
+            {"role": "readonly", "group": "new-group", "group_base": "OU=Realm"},
+            ["readonly"],
+        )
+
+        assert self._calls(array) == []
+        mock_patch.assert_called_once()
+        assert mock_model.call_args.kwargs == {
+            "group": "new-group",
+            "group_base": "OU=Realm",
+        }
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_group_not_given_is_not_compared(self):
+        module, array, mock_patch, _model = self._update(
+            {"role": "readonly"}, ["readonly"]
+        )
+
+        assert self._calls(array) == []
+        mock_patch.assert_not_called()
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_builtin_mapping_refuses_another_role(self):
+        module, array, mock_patch, _model = self._update(
+            {"name": "readonly", "role": "ops_admin"}, ["readonly"]
+        )
+
+        assert "keeps its own role" in module.fail_json.call_args[1]["msg"]
+        assert self._calls(array) == []
+        mock_patch.assert_not_called()
+
+    def test_builtin_mapping_refuses_an_access_policy(self):
+        module, array, _patch, _model = self._update(
+            {"name": "array_admin", "access_policy": "my-policy"}, ["array_admin"]
+        )
+
+        assert "keeps its own role" in module.fail_json.call_args[1]["msg"]
+        assert self._calls(array) == []
+
+    def test_change_through_context_fails(self):
+        module, array, _patch, _model = self._update(
+            {"access_policy": "new-policy", "context": "array-two"},
+            ["old-policy"],
+            role_object_policies=["old-policy"],
+        )
+
+        assert "through context" in module.fail_json.call_args[1]["msg"]
+        assert self._calls(array) == []
+
+    def test_same_binding_through_context_is_no_change(self):
+        module, array, _patch, _model = self._update(
+            {"access_policy": "my-policy", "context": "array-two"},
+            ["my-policy"],
+            role_object_policies=["my-policy"],
+        )
+
+        module.fail_json.assert_not_called()
+        assert self._calls(array) == []
+        module.exit_json.assert_called_once_with(changed=False)
+
+    def test_context_naming_the_array_itself(self):
+        module, array, _patch, _model = self._update(
+            {"access_policy": "new-policy", "context": "array-one"}, ["old-policy"]
+        )
+
+        assert self._calls(array) == [POST_BINDING, DELETE_BINDING]
+        module.exit_json.assert_called_once_with(changed=True)
+
+    def test_older_array_patches_the_role(self):
+        module, array, mock_patch, mock_model = self._update(
+            {"role": "ops_admin"}, [], rest="2.30", current_role="readonly"
+        )
+
+        assert self._calls(array) == []
+        mock_patch.assert_called_once()
+        assert "role" in mock_model.call_args.kwargs
+        module.exit_json.assert_called_once_with(changed=True)
