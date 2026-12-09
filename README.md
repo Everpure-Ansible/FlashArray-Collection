@@ -151,6 +151,7 @@ All modules are idempotent with the exception of modules that change or set pass
 - purefa_network - manage the physical and virtual network settings on the FlashArray
 - purefa_network_access_policy - manage FlashArray network-access policies
 - purefa_ntp - manage the NTP settings on the FlashArray
+- purefa_nvme - manage the NVMe configuration of the FlashArray
 - purefa_offload - manage the offload targets for a FlashArray
 - purefa_pg - manage protection groups on the FlashArray
 - purefa_pgsched - manage protection group snapshot and replication schedules on the FlashArray
