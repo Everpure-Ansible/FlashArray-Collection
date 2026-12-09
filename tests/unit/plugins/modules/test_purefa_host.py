@@ -3057,3 +3057,277 @@ class TestQaFixes:
 
         assert result is False
         assert mock_get_with_context.call_count == 1
+
+
+def _stretch_module(check_mode=False, **params):
+    module = Mock()
+    module.check_mode = check_mode
+    module.params = {"name": "host1", "context": ""}
+    module.params.update(params)
+    return module
+
+
+class _Refused(Exception):
+    """Raised in place of the exit that fail_json makes"""
+
+
+class TestNvmeStretch:
+    """nvme_stretch (REST 2.52) and allow_disconnect (REST 2.60)"""
+
+    @patch("plugins.modules.purefa_host.check_response")
+    @patch("plugins.modules.purefa_host.HostPatch")
+    @patch("plugins.modules.purefa_host.get_with_context")
+    def test_same_mode_is_not_a_change(self, mock_get, mock_patch, mock_check):
+        from plugins.modules.purefa_host import _update_nvme_stretch
+
+        mock_get.return_value = Mock(
+            status_code=200, items=[Mock(nvme_stretch="allow")]
+        )
+        module = _stretch_module(nvme_stretch="allow", allow_disconnect=True)
+
+        assert _update_nvme_stretch(module, Mock()) is False
+        # only the read of the host
+        assert mock_get.call_count == 1
+        mock_patch.assert_not_called()
+
+    @patch("plugins.modules.purefa_host.check_response")
+    @patch("plugins.modules.purefa_host.HostPatch")
+    @patch("plugins.modules.purefa_host.get_with_context")
+    def test_different_mode_is_patched(self, mock_get, mock_patch, mock_check):
+        from plugins.modules.purefa_host import _update_nvme_stretch
+
+        mock_get.return_value = Mock(
+            status_code=200, items=[Mock(nvme_stretch="disallow")]
+        )
+        module = _stretch_module(nvme_stretch="allow")
+        array = Mock()
+
+        assert _update_nvme_stretch(module, array) is True
+        mock_patch.assert_called_once_with(nvme_stretch="allow")
+        assert mock_get.call_args.args[:2] == (array, "patch_hosts")
+        assert mock_get.call_args.kwargs == {
+            "names": ["host1"],
+            "host": mock_patch.return_value,
+        }
+        mock_check.assert_called_once()
+
+    @patch("plugins.modules.purefa_host.check_response")
+    @patch("plugins.modules.purefa_host.HostPatch")
+    @patch("plugins.modules.purefa_host.get_with_context")
+    def test_allow_disconnect_goes_with_the_mode_change(
+        self, mock_get, mock_patch, mock_check
+    ):
+        from plugins.modules.purefa_host import _update_nvme_stretch
+
+        mock_get.return_value = Mock(
+            status_code=200, items=[Mock(nvme_stretch="allow")]
+        )
+        module = _stretch_module(
+            nvme_stretch="allow-only-with-fleet", allow_disconnect=True
+        )
+
+        assert _update_nvme_stretch(module, Mock()) is True
+        mock_patch.assert_called_once_with(
+            nvme_stretch="allow-only-with-fleet", allow_disconnect=True
+        )
+
+    @patch("plugins.modules.purefa_host.check_response")
+    @patch("plugins.modules.purefa_host.HostPatch")
+    @patch("plugins.modules.purefa_host.get_with_context")
+    def test_allow_disconnect_false_is_not_sent(self, mock_get, mock_patch, mock_check):
+        from plugins.modules.purefa_host import _update_nvme_stretch
+
+        mock_get.return_value = Mock(
+            status_code=200, items=[Mock(nvme_stretch="allow")]
+        )
+        module = _stretch_module(nvme_stretch="disallow", allow_disconnect=False)
+
+        assert _update_nvme_stretch(module, Mock()) is True
+        mock_patch.assert_called_once_with(nvme_stretch="disallow")
+
+    @patch("plugins.modules.purefa_host.check_response")
+    @patch("plugins.modules.purefa_host.HostPatch")
+    @patch("plugins.modules.purefa_host.get_with_context")
+    def test_check_mode_reports_the_change_without_patching(
+        self, mock_get, mock_patch, mock_check
+    ):
+        from plugins.modules.purefa_host import _update_nvme_stretch
+
+        mock_get.return_value = Mock(
+            status_code=200, items=[Mock(nvme_stretch="disallow")]
+        )
+        module = _stretch_module(check_mode=True, nvme_stretch="allow")
+
+        assert _update_nvme_stretch(module, Mock()) is True
+        assert mock_get.call_count == 1
+        mock_patch.assert_not_called()
+
+    @patch("plugins.modules.purefa_host._update_nvme_stretch")
+    @patch("plugins.modules.purefa_host.get_cached_api_version")
+    @patch("plugins.modules.purefa_host.get_with_context")
+    @patch("plugins.modules.purefa_host.LooseVersion", side_effect=lambda x: x)
+    def test_update_host_reports_the_mode_change(
+        self, mock_lv, mock_get, mock_api_version, mock_update_stretch
+    ):
+        module = _stretch_module(
+            rename=None,
+            state="present",
+            vlan=None,
+            iqn=None,
+            wwns=None,
+            nqn=None,
+            volume=None,
+            personality=None,
+            preferred_array=None,
+            host_user=None,
+            target_user=None,
+            nvme_stretch="allow",
+        )
+        mock_api_version.return_value = "2.60"
+        mock_get.return_value = Mock(status_code=200, items=[])
+
+        mock_update_stretch.return_value = True
+        update_host(module, Mock())
+        module.exit_json.assert_called_once_with(changed=True)
+
+        module.exit_json.reset_mock()
+        mock_update_stretch.return_value = False
+        update_host(module, Mock())
+        module.exit_json.assert_called_once_with(changed=False)
+
+    @patch("plugins.modules.purefa_host.check_response")
+    @patch("plugins.modules.purefa_host.HostPost")
+    @patch("plugins.modules.purefa_host.get_with_context")
+    def test_new_host_is_created_in_the_mode(self, mock_get, mock_post, mock_check):
+        module = _stretch_module(
+            vlan=None,
+            nqn=None,
+            iqn=None,
+            wwns=None,
+            personality=None,
+            preferred_array=None,
+            host_user=None,
+            target_user=None,
+            volume=None,
+            nvme_stretch="allow",
+        )
+
+        make_host(module, Mock())
+
+        mock_post.assert_called_once_with(nvme_stretch="allow")
+        assert mock_get.call_args.kwargs["host"] is mock_post.return_value
+        module.exit_json.assert_called_once_with(changed=True)
+
+    @patch("plugins.modules.purefa_host.check_response")
+    @patch("plugins.modules.purefa_host.HostPost")
+    @patch("plugins.modules.purefa_host.get_with_context")
+    def test_new_host_without_a_mode_sends_none(self, mock_get, mock_post, mock_check):
+        module = _stretch_module(
+            vlan=None,
+            nqn=None,
+            iqn=None,
+            wwns=None,
+            personality=None,
+            preferred_array=None,
+            host_user=None,
+            target_user=None,
+            volume=None,
+            nvme_stretch=None,
+        )
+
+        make_host(module, Mock())
+
+        mock_post.assert_called_once_with()
+
+    @patch("plugins.modules.purefa_host.check_response")
+    @patch("plugins.modules.purefa_host.HostPost")
+    @patch("plugins.modules.purefa_host.get_with_context")
+    def test_multiple_hosts_are_created_in_the_mode(
+        self, mock_get, mock_post, mock_check
+    ):
+        module = _stretch_module(
+            name="esx",
+            start=1,
+            count=2,
+            digits=2,
+            suffix=None,
+            personality="esxi",
+            nvme_stretch="allow",
+        )
+
+        make_multi_hosts(module, Mock())
+
+        mock_post.assert_called_once_with(personality="esxi", nvme_stretch="allow")
+        assert mock_get.call_args.kwargs["names"] == ["esx01", "esx02"]
+
+    def _main(self, rest_version, **params):
+        """Run main() up to the first fail_json, return its message"""
+        from packaging.version import Version
+        from plugins.modules import purefa_host
+
+        module = _stretch_module(
+            rename=None,
+            state="present",
+            suffix=None,
+            vlan=None,
+            personality="",
+            wwns=None,
+            nqn=None,
+            count=None,
+            move=None,
+        )
+        module.params.update(params)
+        module.fail_json.side_effect = _Refused
+        with patch.object(
+            purefa_host, "AnsibleModule", return_value=module
+        ) as ansible_module, patch.object(purefa_host, "get_array"), patch.object(
+            purefa_host, "get_cached_api_version", return_value=rest_version
+        ), patch.object(
+            purefa_host, "LooseVersion", side_effect=Version
+        ), patch.object(
+            purefa_host, "_is_cbs", return_value=False
+        ), patch.object(
+            purefa_host, "get_host", side_effect=_Refused("reached the host lookup")
+        ):
+            try:
+                purefa_host.main()
+            except _Refused:
+                pass
+        message = (
+            module.fail_json.call_args.kwargs["msg"]
+            if module.fail_json.called
+            else None
+        )
+        return message, ansible_module
+
+    def test_nvme_stretch_needs_rest_2_52(self):
+        message, ansible_module = self._main("2.51", nvme_stretch="allow")
+
+        assert (
+            message == "'nvme_stretch' is not supported until REST API 2.52 or higher"
+        )
+        assert ansible_module.call_args.kwargs["required_by"] == {
+            "allow_disconnect": "nvme_stretch"
+        }
+
+    def test_allow_disconnect_needs_rest_2_60(self):
+        message, ansible_module = self._main(
+            "2.59", nvme_stretch="allow", allow_disconnect=True
+        )
+
+        assert "'allow_disconnect' needs REST API 2.60 or higher" in message
+        assert "REST API 2.59 is in use" in message
+
+    def test_allow_disconnect_false_is_accepted_below_rest_2_60(self):
+        message, ansible_module = self._main(
+            "2.59", nvme_stretch="allow", allow_disconnect=False
+        )
+
+        assert message is None
+
+    def test_both_are_accepted_at_rest_2_60(self):
+        message, ansible_module = self._main(
+            "2.60", nvme_stretch="allow", allow_disconnect=True
+        )
+
+        assert message is None

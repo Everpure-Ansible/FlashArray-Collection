@@ -169,6 +169,28 @@ options:
     - If set to I(untagged), the host can only access untagged VLANs.
     - If set to a number between 1 and 4094, the host can only access the specified VLAN with that number.
     version_added: '1.16.0'
+  nvme_stretch:
+    type: str
+    description:
+    - How the host behaves with volumes in a stretched pod when it connects
+      over NVMe.
+    - Use C(allow) for a host operating system that supports NVMe dispersed
+      namespaces. Otherwise use C(allow-only-with-fleet) when the array is in
+      a fleet, or C(disallow).
+    - C(allow-only-with-fleet) needs the array to allow it. See
+      M(everpure.flasharray.purefa_nvme).
+    - Requires REST API 2.52 or higher.
+    choices: [ disallow, allow, allow-only-with-fleet ]
+    version_added: '1.47.0'
+  allow_disconnect:
+    type: bool
+    description:
+    - Let a change of O(nvme_stretch) go ahead when the host has active NVMe
+      connections. The array disconnects them and stops the host reconnecting
+      for 60 seconds.
+    - Without it the array refuses the change while such connections exist.
+    - Requires REST API 2.60 or higher.
+    version_added: '1.47.0'
   context:
     description:
     - Name of fleet member on which to perform the operation.
@@ -209,6 +231,14 @@ EXAMPLES = r"""
   everpure.flasharray.purefa_host:
     name: foo
     personality: aix
+    fa_url: 10.10.10.2
+    api_token: e31060a7-21fc-e277-6240-25983c6c4592
+
+- name: Let an NVMe host use volumes in stretched pods, dropping its active connections
+  everpure.flasharray.purefa_host:
+    name: foo
+    nvme_stretch: allow-only-with-fleet
+    allow_disconnect: true
     fa_url: 10.10.10.2
     api_token: e31060a7-21fc-e277-6240-25983c6c4592
 
@@ -395,6 +425,8 @@ VLAN_API_VERSION = "2.16"
 CONTEXT_API_VERSION = "2.38"
 REALMS_CONTEXT_VERSION = "2.47"
 NUTANIX_API_VERSION = "2.50"
+NVME_STRETCH_API_VERSION = "2.52"
+ALLOW_DISCONNECT_API_VERSION = "2.60"
 
 
 def _is_cbs(array, is_cbs=False):
@@ -590,6 +622,38 @@ def _set_host_personality(module, array):
     check_response(
         res, module, f"Failed to set personality on host {module.params['name']}"
     )
+
+
+def _host_post(module, **fields):
+    """Body for a host creation, with the NVMe stretch mode when one is asked for"""
+    if module.params.get("nvme_stretch"):
+        fields["nvme_stretch"] = module.params["nvme_stretch"]
+    return HostPost(**fields)
+
+
+def _update_nvme_stretch(module, array):
+    """Change the NVMe stretch mode of a host, True when it differs"""
+    host = get_host(module, array)
+    if getattr(host, "nvme_stretch", None) == module.params["nvme_stretch"]:
+        return False
+    if not module.check_mode:
+        fields = {"nvme_stretch": module.params["nvme_stretch"]}
+        if module.params.get("allow_disconnect"):
+            fields["allow_disconnect"] = True
+        res = get_with_context(
+            array,
+            "patch_hosts",
+            CONTEXT_API_VERSION,
+            module,
+            names=[module.params["name"]],
+            host=HostPatch(**fields),
+        )
+        check_response(
+            res,
+            module,
+            f"Setting the NVMe stretch mode of host {module.params['name']}",
+        )
+    return True
 
 
 def _set_preferred_array(module, array):
@@ -958,9 +1022,9 @@ def make_multi_hosts(module, array):
                     module.params["name"] + str(host_num).zfill(module.params["digits"])
                 )
         if module.params["personality"]:
-            host = HostPost(personality=module.params["personality"])
+            host = _host_post(module, personality=module.params["personality"])
         else:
-            host = HostPost()
+            host = _host_post(module)
         res = get_with_context(
             array, "post_hosts", CONTEXT_API_VERSION, module, names=hosts, host=host
         )
@@ -982,7 +1046,7 @@ def make_host(module, array):
             CONTEXT_API_VERSION,
             module,
             names=[module.params["name"]],
-            host=HostPost(),
+            host=_host_post(module),
         )
         check_response(res, module, f"Host {module.params['name']} creation")
         if module.params["vlan"]:
@@ -1057,6 +1121,7 @@ def update_host(module, array):
                     )
                 )
         init_changed = pers_changed = pref_changed = chap_changed = False
+        stretch_changed = False
         volumes = list(
             get_with_context(
                 array,
@@ -1068,6 +1133,8 @@ def update_host(module, array):
         )
         if module.params["iqn"] or module.params["wwns"] or module.params["nqn"]:
             init_changed = _update_host_initiators(module, array)
+        if module.params.get("nvme_stretch"):
+            stretch_changed = _update_nvme_stretch(module, array)
         if module.params["volume"]:
             current_vols = [vol.volume.name for vol in volumes]
             if not module.params["volume"] in current_vols:
@@ -1085,6 +1152,7 @@ def update_host(module, array):
             or pref_changed
             or chap_changed
             or vlan_changed
+            or stretch_changed
             or renamed
         )
     else:
@@ -1273,6 +1341,10 @@ def main():
             ),
             preferred_array=dict(type="list", elements="str"),
             vlan=dict(type="str"),
+            nvme_stretch=dict(
+                type="str", choices=["disallow", "allow", "allow-only-with-fleet"]
+            ),
+            allow_disconnect=dict(type="bool"),
             context=dict(type="str", default=""),
             move=dict(type="list", elements="str"),
             modify_resource_access=dict(
@@ -1295,6 +1367,7 @@ def main():
         supports_check_mode=True,
         required_together=required_together,
         mutually_exclusive=mutually_exclusive,
+        required_by={"allow_disconnect": "nvme_stretch"},
     )
 
     if not HAS_PURESTORAGE:
@@ -1346,6 +1419,20 @@ def main():
             msg="'{0}' personality is not supported until REST API 2.50 or higher".format(
                 module.params["personality"]
             )
+        )
+    if module.params.get("nvme_stretch") and LooseVersion(
+        NVME_STRETCH_API_VERSION
+    ) > LooseVersion(api_version):
+        module.fail_json(
+            msg="'nvme_stretch' is not supported until REST API 2.52 or higher"
+        )
+    if module.params.get("allow_disconnect") and LooseVersion(
+        ALLOW_DISCONNECT_API_VERSION
+    ) > LooseVersion(api_version):
+        module.fail_json(
+            msg="'allow_disconnect' needs REST API 2.60 or higher, from both the "
+            "array and py-pure-client (1.101.0 or higher). REST API {0} is in "
+            "use.".format(api_version)
         )
     if module.params["vlan"] and module.params["vlan"] not in ["any", "untagged"]:
         try:
