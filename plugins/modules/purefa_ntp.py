@@ -56,6 +56,7 @@ options:
     - Name of fleet member on which to perform the ntp operation.
     - This requires the array receiving the request is a member of a fleet
       and the context name to be a member of the same fleet.
+    - I(state=test) with a context requires REST API 2.60 or higher.
     type: str
     default: ""
     version_added: '1.37.0'
@@ -78,6 +79,13 @@ EXAMPLES = r"""
       - "1.pool.ntp.org"
       - "2.pool.ntp.org"
       - "3.pool.ntp.org"
+    fa_url: 10.10.10.2
+    api_token: e31060a7-21fc-e277-6240-25983c6c4592
+
+- name: Test the NTP servers of another fleet member
+  everpure.flasharray.purefa_ntp:
+    state: test
+    context: array2
     fa_url: 10.10.10.2
     api_token: e31060a7-21fc-e277-6240-25983c6c4592
 """
@@ -107,20 +115,14 @@ except ImportError:
 
 KEY_API_VERSION = "2.26"
 CONTEXT_API_VERSION = "2.38"
+# The NTP test takes a fleet context from this version
+TEST_CONTEXT_API_VERSION = "2.60"
 
 
 def _is_cbs(array, is_cbs=False):
     """Is the selected array a Cloud Block Store"""
-    # api_version = array.get_rest_version()
-    #
-    # Until get_controller has context_names we can check against a target system
-    # CBS can't be support for Fusion
-    #
-    # if LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version):
-    #    model = list(
-    #        array.get_controllers(context_names=[module.params["context"]]).items
-    #    )[0].model
-    # else:
+    # get_controllers takes no fleet context, so this is the model of the
+    # array that receives the request
     model = list(array.get_controllers().items)[0].model
     is_cbs = bool("CBS" in model)
     return is_cbs
@@ -136,16 +138,12 @@ def remove(duplicate):
 
 def test_ntp(module, array):
     """Test NTP configuration"""
-    # api_version = array.get_rest_version()
     test_response = []
-    #
-    # Until get_arrays_ntp_test has context_names we can check against a target system
-    # test_ntp is not supported with context
-    #
-    # if LooseVersion(CONTEXT_API_VERSION) <= LooseVersion(api_version):
-    #     response = list(array.get_arrays_ntp_test(context_names=[module.params["context"]]).items)
-    # else:
-    res = array.get_arrays_ntp_test()
+    # main() has checked that the REST version in use takes a context here
+    kwargs = {}
+    if module.params["context"]:
+        kwargs["context_names"] = [module.params["context"]]
+    res = array.get_arrays_ntp_test(**kwargs)
     check_response(res, module, "Test of NTP servers")
     # The TestResult model only carries the fields the array chose to report,
     # so every field is read with a default (resource in particular may be
@@ -260,9 +258,14 @@ def main():
     state = module.params["state"]
     key_given = module.params.get("ntp_key") is not None
     if state == "test":
-        # Fail if context is set as not supported
-        if module.params["context"]:
-            module.fail_json(msg="NTP testing is not supported with context")
+        if module.params["context"] and LooseVersion(
+            TEST_CONTEXT_API_VERSION
+        ) > LooseVersion(api_version):
+            module.fail_json(
+                msg="NTP testing with context needs REST API {0} or higher, from "
+                "both the array and py-pure-client (1.101.0 or higher). REST API "
+                "{1} is in use.".format(TEST_CONTEXT_API_VERSION, api_version)
+            )
         # test_ntp reports the result and exits
         test_ntp(module, array)
         return
