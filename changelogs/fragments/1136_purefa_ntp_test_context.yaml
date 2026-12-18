@@ -1,0 +1,2 @@
+minor_changes:
+  - "purefa_ntp - ``state=test`` now accepts ``context`` on arrays with REST 2.60 or later; on older arrays it fails with the REST version in use."
