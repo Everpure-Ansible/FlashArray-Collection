@@ -89,34 +89,57 @@ class TestMain:
         mock_module.fail_json.assert_not_called()
         mock_test_ntp.assert_called_once_with(mock_module, mock_array)
 
-    @patch("plugins.modules.purefa_ntp.test_ntp")
-    @patch("plugins.modules.purefa_ntp.get_array")
-    @patch("plugins.modules.purefa_ntp.AnsibleModule")
-    def test_main_state_test_with_context_fails(
-        self, mock_ansible_module, mock_get_array, mock_test_ntp
-    ):
-        """state=test is refused for a fleet context"""
-        import pytest
+    def _run_test_state(self, rest, context):
+        """Run main() with state=test on an array that speaks ``rest``"""
+        from packaging.version import Version
 
         mock_module = Mock()
         mock_module.params = {
             "state": "test",
-            "context": "array2",
+            "context": context,
             "ntp_servers": None,
             "ntp_key": None,
         }
         mock_module.fail_json.side_effect = SystemExit(1)
-        mock_ansible_module.return_value = mock_module
         mock_array, _unused = _physical_array([])
-        mock_get_array.return_value = mock_array
+        mock_array.get_rest_version.return_value = rest
+        with patch("plugins.modules.purefa_ntp.AnsibleModule") as ansible_module, patch(
+            "plugins.modules.purefa_ntp.get_array", return_value=mock_array
+        ), patch("plugins.modules.purefa_ntp.LooseVersion", side_effect=Version), patch(
+            "plugins.modules.purefa_ntp.test_ntp"
+        ) as run_test:
+            ansible_module.return_value = mock_module
+            try:
+                main()
+            except SystemExit:
+                pass
+        return mock_module, mock_array, run_test
 
-        with pytest.raises(SystemExit):
-            main()
+    def test_main_state_test_with_context_below_rest_260_fails(self):
+        """A context on the NTP test is refused before REST 2.60"""
+        for rest in ("2.38", "2.59"):
+            module, _array, run_test = self._run_test_state(rest, "array2")
 
-        mock_module.fail_json.assert_called_once_with(
-            msg="NTP testing is not supported with context"
-        )
-        mock_test_ntp.assert_not_called()
+            module.fail_json.assert_called_once()
+            message = module.fail_json.call_args[1]["msg"]
+            assert "REST API 2.60 or higher" in message
+            assert "REST API {0} is in use".format(rest) in message
+            run_test.assert_not_called()
+
+    def test_main_state_test_with_context_from_rest_260_runs(self):
+        """From REST 2.60 the NTP test runs for a fleet context"""
+        for rest in ("2.60", "2.61"):
+            module, array, run_test = self._run_test_state(rest, "array2")
+
+            module.fail_json.assert_not_called()
+            run_test.assert_called_once_with(module, array)
+
+    def test_main_state_test_without_context_runs_on_old_rest(self):
+        """The version check applies only when a context is given"""
+        module, array, run_test = self._run_test_state("2.38", "")
+
+        module.fail_json.assert_not_called()
+        run_test.assert_called_once_with(module, array)
 
     @patch("plugins.modules.purefa_ntp.create_ntp")
     @patch("plugins.modules.purefa_ntp.get_with_context")
@@ -281,6 +304,29 @@ class TestNtpTest:
         assert len(call_args["test_response"]) == 1
         assert call_args["test_response"][0]["enabled"] == "true"
         assert call_args["test_response"][0]["success"] == "true"
+
+    def test_ntp_test_sends_the_context(self):
+        """A context is passed to the array as context_names"""
+        mock_module = Mock()
+        mock_module.params = {"context": "array2"}
+        mock_array = Mock()
+        mock_array.get_arrays_ntp_test.return_value = Mock(status_code=200, items=[])
+
+        ntp_test_func(mock_module, mock_array)
+
+        mock_array.get_arrays_ntp_test.assert_called_once_with(context_names=["array2"])
+        mock_module.exit_json.assert_called_once_with(changed=False, test_response=[])
+
+    def test_ntp_test_without_context_sends_no_context(self):
+        """Without a context the call carries no context_names"""
+        mock_module = Mock()
+        mock_module.params = {"context": ""}
+        mock_array = Mock()
+        mock_array.get_arrays_ntp_test.return_value = Mock(status_code=200, items=[])
+
+        ntp_test_func(mock_module, mock_array)
+
+        mock_array.get_arrays_ntp_test.assert_called_once_with()
 
     def test_ntp_test_sparse_result(self):
         """A TestResult without resource or optional fields must not crash"""
